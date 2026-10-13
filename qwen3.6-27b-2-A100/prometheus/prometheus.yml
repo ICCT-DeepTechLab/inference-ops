@@ -35,6 +35,8 @@ rule_files:
   # Recording rules for per-consumer usage, plus the quota alerts that depend on
   # them. Split out so alerts.yml stays readable as the operational contract.
   - /etc/prometheus/rules.yml
+  # side-svc (a side service): list freshness and failed downloads. /opt/side-svc, deploy/prometheus/.
+  - /etc/prometheus/side-svc-alerts.yml
 
 # -----------------------------------------------------------------------------
 # Alert DELIVERY. Added 2026-09-04, and its absence was the most consequential
@@ -380,6 +382,17 @@ scrape_configs:
     static_configs:
       - targets:
           - keymgr:8080
+        labels:
+          node: a100
+
+  # ---------------------------------------------------------------------------
+  # side-svc (a side service), a separate compose project.
+  # On edge; a missing target is covered by PrometheusTargetDown.
+  # ---------------------------------------------------------------------------
+  - job_name: side-svc
+    static_configs:
+      - targets:
+          - side-svc:8080
         labels:
           node: a100
 
