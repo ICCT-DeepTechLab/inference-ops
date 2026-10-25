@@ -29,7 +29,7 @@ CORPUS_MOUNT=()
 [ -n "${EVAL_CORPUS:-}" ] && CORPUS_MOUNT=(-v "${EVAL_CORPUS}:/corpus:ro")
 
 docker run --rm --cpuset-cpus 48-55 \
-  --network qwen36-27b-backend \
+  --network qwen36-27b-engines \
   "${CORPUS_MOUNT[@]}" \
   -e SGLANG_API_KEY \
   -v "$(pwd)/tuning/bench:/bench:ro" \

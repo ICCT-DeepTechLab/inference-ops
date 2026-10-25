@@ -41,7 +41,7 @@ mkdir -p "$OUT_DIR"
 OUT_FILE="${OUT_DIR}/ladder_${REPLICA}_${LABEL}.json"
 
 docker run --rm \
-  --network qwen36-27b-backend \
+  --network qwen36-27b-engines \
   -e SGLANG_API_KEY="${SGLANG_API_KEY}" \
   -v "$(pwd)/tuning/bench:/bench:ro" \
   -v "$(pwd)/${OUT_DIR}:/out" \

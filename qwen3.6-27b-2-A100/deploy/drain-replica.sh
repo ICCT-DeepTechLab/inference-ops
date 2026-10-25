@@ -62,7 +62,7 @@ for w in json.load(sys.stdin)['workers']:
 # The worker's own count of running + queued requests (the router's view ends
 # at DELETE; requests it already forwarded keep running on the worker).
 worker_busy() {
-  docker run --rm --network qwen36-27b-backend --cpuset-cpus 48-55 python:3.12-slim \
+  docker run --rm --network qwen36-27b-engines --cpuset-cpus 48-55 python:3.12-slim \
     python3 -c "
 import re,urllib.request
 t=urllib.request.urlopen('$URL/metrics',timeout=10).read().decode()

@@ -79,7 +79,7 @@ alone. Throughput results are not affected by this caveat.
 
 ```bash
 # 0. preflight telemetry (fails loudly if the DCP fields are missing)
-source .env && docker run --rm --network qwen36-27b-backend \
+source .env && docker run --rm --network qwen36-27b-engines \
   -e SGLANG_API_KEY="$SGLANG_API_KEY" -v "$(pwd)/tuning/bench:/bench:ro" \
   python:3.12-slim python3 /bench/capture.py --host qwen36-27b-r1 --port 8002
 

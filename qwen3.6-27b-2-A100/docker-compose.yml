@@ -393,6 +393,8 @@ x-replica-common: &replica-common
 
     # Hugging Face auth
     - HF_TOKEN=${HF_TOKEN:?set HF_TOKEN in .env}
+    # The engine key, read by the engine patches (works with several tokenizer workers).
+    - SGLANG_ENGINE_API_KEY=${SGLANG_API_KEY:?set SGLANG_API_KEY in .env}
     - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:?set HF_TOKEN in .env}
 
     # SGLang OpenAI-compatible API auth (internal key; only the gateway and
@@ -416,8 +418,9 @@ x-replica-common: &replica-common
       max-size: "50m"
       max-file: "5"
 
+  # Engine network (2026-10-26): the replicas and the services that call them.
   networks:
-    - qwen36-27b-backend
+    - qwen36-27b-engines
 
 # NOTE on flag duplication: the two replica command blocks below are
 # intentionally identical except for --port. YAML cannot splice an anchor
@@ -500,6 +503,33 @@ x-replica-common: &replica-common
 # client-overridable.
 #
 # Full analysis, evidence and rollout gates: tuning/docs/UPGRADE_QWEN3.8.md
+#
+# 2026-10-25: medium, not xhigh (the operator: "default medium, high only for
+# personal keys"). Patch 5 pins every chat request's effort itself (default
+# medium, ceiling = max(the key's effort, medium); only owner has xhigh), so
+# this value is only what a request would get if patch 5 failed to load.
+#
+# --speculative-use-block-verification (2026-10-25 r1, 2026-10-26 r0): DFLASH accepts a
+# sampled draft block as a whole more often; lossless (same output
+# distribution). Drained r1, ABBA rounds (tuning/trial/bv_trial.py): accept
+# +5.1% / tok/s +5.2% short at c4, +4.2% / +4.0% at 20K context. Patch 16
+# makes it a runtime knob (block_verification 0/1) for the live A/B.
+#
+# --speculative-draft-window-size 4096 (2026-10-26, r1 first): the DFlash2 draft
+# keeps only the last 4096 target tokens in its own KV (compact cache), so the
+# draft reads the same at 262K as at 4K (~2.6 GB less per step at today's
+# contexts). It frees NO VRAM: the compact table indexes the same global KV
+# space, so the draft pool keeps the target's token count (boot log 381,504).
+# Output unchanged (verification is lossless); only acceptance can move.
+# r1 from 2026-10-26 21:12 UTC, r0 from ~21:35 (long-context decode ahead on r1).
+#
+# --max-running-requests 6 / --cuda-graph-max-bs-decode 6 (2026-10-26, r1 then
+# r0; replicas identical): the 381K pool (365K with 6 seats) holds ~4 average (80-95K) requests, so the
+# extra seats serve short requests and other keys while tenant-a holds its
+# 3 low seats (patch 10). Watch per-request decode at long context, retractions.
+#
+# --tokenizer-worker-num 4 on r0, 2 on r1 (2026-10-26, was 1; compared under a
+# burst test).
 # =============================================================================
 
 services:
@@ -621,7 +651,7 @@ services:
   #                    log — if it still reads [1, 2], the clamp did not lift
   #                    and the concurrency raise bought nothing.
   #
-  #   queueing       : --max-queued-requests 32 is the ONLY admission control
+  #   queueing       : --max-queued-requests 64 (32 until 2026-10-26) is the ONLY admission control
   #                    in the stack (the router's token bucket was removed —
   #                    see the router block). Without it the worker queue is
   #                    unbounded and overload turns into a silent wait until
@@ -886,7 +916,7 @@ services:
       --model-path Qwen/Qwen3.8-27B-FP8
       --revision 017b9c7af6b5689d5dd426a76e0bc077eb5ca20a
       --served-model-name qwen36-27b
-      --default-chat-template-kwargs '{"reasoning_effort":"xhigh","preserve_thinking":true}'
+      --default-chat-template-kwargs '{"reasoning_effort":"medium","preserve_thinking":true}'
       --host 0.0.0.0
       --port 8001
       --mm-preprocess-cache-size-mb 2048
@@ -899,7 +929,7 @@ services:
       --tp 1
       --context-length 262144
       --mem-fraction-static 0.92
-      --tokenizer-worker-num 1
+      --tokenizer-worker-num 4
       --attention-backend flashinfer
       --mm-feature-transport cpu
       --enable-hierarchical-cache
@@ -915,9 +945,9 @@ services:
       --chunked-prefill-size 4096
       --prefill-decode-interval 1
       --max-prefill-tokens 4096
-      --max-running-requests 4
-      --max-queued-requests 32
-      --cuda-graph-max-bs-decode 4
+      --max-running-requests 6
+      --max-queued-requests 64
+      --cuda-graph-max-bs-decode 6
       --cuda-graph-max-bs-prefill 2048
       --schedule-policy shortest-prefill-first
       --reasoning-parser qwen3
@@ -940,8 +970,9 @@ services:
       --speculative-draft-model-revision dedf8df68adfb1afeaf7b7480c0a0243108177b4
       --speculative-num-draft-tokens 8
       --speculative-draft-kv-cache-dtype fp8_e4m3
+      --speculative-use-block-verification
+      --speculative-draft-window-size 4096
       --watchdog-timeout 180
-      --api-key ${SGLANG_API_KEY}
 
     healthcheck:
       # /health is a GENERATION probe, not a liveness check — parameters
@@ -1059,7 +1090,7 @@ services:
       --model-path Qwen/Qwen3.8-27B-FP8
       --revision 017b9c7af6b5689d5dd426a76e0bc077eb5ca20a
       --served-model-name qwen36-27b
-      --default-chat-template-kwargs '{"reasoning_effort":"xhigh","preserve_thinking":true}'
+      --default-chat-template-kwargs '{"reasoning_effort":"medium","preserve_thinking":true}'
       --host 0.0.0.0
       --port 8002
       --mm-preprocess-cache-size-mb 2048
@@ -1072,7 +1103,7 @@ services:
       --tp 1
       --context-length 262144
       --mem-fraction-static 0.92
-      --tokenizer-worker-num 1
+      --tokenizer-worker-num 2
       --attention-backend flashinfer
       --mm-feature-transport cpu
       --enable-hierarchical-cache
@@ -1088,9 +1119,9 @@ services:
       --chunked-prefill-size 4096
       --prefill-decode-interval 1
       --max-prefill-tokens 4096
-      --max-running-requests 4
-      --max-queued-requests 32
-      --cuda-graph-max-bs-decode 4
+      --max-running-requests 6
+      --max-queued-requests 64
+      --cuda-graph-max-bs-decode 6
       --cuda-graph-max-bs-prefill 2048
       --schedule-policy shortest-prefill-first
       --reasoning-parser qwen3
@@ -1113,8 +1144,9 @@ services:
       --speculative-draft-model-revision dedf8df68adfb1afeaf7b7480c0a0243108177b4
       --speculative-num-draft-tokens 8
       --speculative-draft-kv-cache-dtype fp8_e4m3
+      --speculative-use-block-verification
+      --speculative-draft-window-size 4096
       --watchdog-timeout 180
-      --api-key ${SGLANG_API_KEY}
 
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
@@ -1241,26 +1273,21 @@ services:
     # tracing was removed on 2026-09-14; gateway and engine rows now join on
     # the response id, gateway chat_id = engine rid.)
     #
-    # ADMISSION CONTROL (added 2026-09-04): --max-concurrent-requests,
-    # --queue-size, --queue-timeout-secs.
+    # ADMISSION CONTROL: none in the router (removed again 2026-10-26).
     #
-    # All three were unset, and --max-concurrent-requests defaults to -1 —
-    # unlimited. The router accepted any amount of concurrency and handed it
-    # straight to the workers, which are capped at --max-running-requests 4
-    # each. So a burst never failed anywhere: it queued inside the engines,
-    # where the only symptom is TTFT climbing for every tenant at once and
-    # nothing ever reporting "full".
-    #
-    #   16  = 2x the engine's real capacity (2 replicas x 4 running). Enough
-    #         in flight to keep both replicas and their prefill batches
-    #         saturated, without an unbounded backlog forming ahead of them.
-    #   64  = bounded queue, so a short burst waits instead of 429ing, but the
-    #         backlog itself cannot become the outage.
-    #   300 = queue timeout, NOT the 60s default. Requests here legitimately
-    #         run tens of seconds (a measured 36k-token prompt takes ~35s), so
-    #         60s would reject work that was going to succeed. Still far inside
-    #         --request-timeout-secs 900, so the queue gives up long before the
-    #         request does.
+    # 2026-09-04 added --max-concurrent-requests 16 / --queue-size 64 /
+    # --queue-timeout-secs 300 believing 16 was a concurrency cap. It is a
+    # TOKEN BUCKET that refills at 16/s (--rate-limit-tokens-per-second
+    # defaults to it), and a queued request gives up after its own short
+    # computed wait, not the queue timeout. Measured 2026-10-25/26 (a tester's
+    # Claude Code load test): of 48 and 64 simultaneous requests only 18-19
+    # passed and the rest got an instant 408 with an empty body ("Queue:
+    # request timed out waiting for token"); during a roll the same bucket
+    # 408'd queued requests after 5-63 s. Requests held there also bypass the
+    # engines' priority lane and decode share, which only see what reaches
+    # the engine. Backpressure is the engines' bounded queue,
+    # --max-queued-requests (64 each since 2026-10-26: 2 x (4 + 64) = 136
+    # simultaneous requests before a 503).
     #
     # POISON-PILL CONTAINMENT (added 2026-09-21, after the 2026-09-20 incident —
     # docs/INCIDENT-2026-09-20-IMAGE-TOKEN-CASCADE.md). All three were previously
@@ -1327,9 +1354,6 @@ services:
       --balance-abs-threshold 1
       --worker-urls http://qwen36-27b-r0:8001 http://qwen36-27b-r1:8002
       --request-timeout-secs 900
-      --max-concurrent-requests 16
-      --queue-size 64
-      --queue-timeout-secs 300
       --health-check-interval-secs 15
       --health-failure-threshold 2
       --health-check-timeout-secs 10
@@ -1366,8 +1390,8 @@ services:
         max-file: "5"
 
     networks:
-      - qwen36-27b-backend   # reach workers
-      - edge                 # be reachable from Caddy
+      - qwen36-27b-engines   # reach the engines
+      - gwr                  # the gateway's path
 
   # ---------------------------------------------------------------------------
   # Caddy — TLS termination, edge auth (no request-body cap since 2026-08-15)
@@ -1437,7 +1461,21 @@ networks:
     name: edge
     external: true
 
-  # Project-owned backend — workers + router (+ metrics overlay) only.
+  # The gateway's path to the router. Created once:
+  #   docker network create --internal gwr
+  gwr:
+    name: gwr
+    external: true
+
+  # Engines + the few services that must call them (2026-10-26). Not internal:
+  # the engines contact the Hugging Face hub at boot. Created once:
+  #   docker network create qwen36-27b-engines
+  qwen36-27b-engines:
+    name: qwen36-27b-engines
+    external: true
+
+  # Project-owned backend — metrics overlay (Prometheus, Grafana, ClickHouse,
+  # Vector, exporters); the engines left it 2026-10-26.
   qwen36-27b-backend:
     name: qwen36-27b-backend
     driver: bridge

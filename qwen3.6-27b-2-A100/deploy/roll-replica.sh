@@ -102,7 +102,7 @@ print('')" "$1" "$2"
 # at DELETE; requests it already forwarded keep running on the worker until
 # they finish, so this, not the worker list, says when it is safe to recreate.
 worker_busy() {
-  docker run --rm --network qwen36-27b-backend --cpuset-cpus 48-55 python:3.12-slim \
+  docker run --rm --network qwen36-27b-engines --cpuset-cpus 48-55 python:3.12-slim \
     python3 -c "
 import re,urllib.request
 t=urllib.request.urlopen('$URL/metrics',timeout=10).read().decode()
@@ -147,6 +147,13 @@ while :; do
   busy=$(worker_busy || echo "?")
   el=$(( $(date +%s) - t0 ))
   [ "$busy" = "0" ] && { echo "$SVC idle after ${el}s"; break; }
+  # A replica that is down (crash-looping, never healthy) holds no requests,
+  # but its /metrics refuses connections, so busy stays "?" until the drain
+  # timeout and the roll never recreates it (2026-10-26: a bad trial flag).
+  if [ "$busy" = "?" ] && [ "$(docker inspect -f '{{.State.Health.Status}}' "$SVC" 2>/dev/null)" != healthy ]; then
+    echo "$SVC is not serving (not healthy, /metrics unreachable): nothing in flight"
+    break
+  fi
   if [ "$el" -gt "$DRAIN_TIMEOUT" ]; then
     echo "ERROR: $SVC still has $busy running/queued after ${DRAIN_TIMEOUT}s." >&2
     echo "       Not recreating. It stays drained; traffic stays on $PEER." >&2

@@ -42,6 +42,7 @@ def check(label, ok, detail=""):
 
 
 check("chat hook installed", getattr(sc.OpenAIServingChat, "_keypolicy_effort", False))
+check("claude_thinking field on ChatCompletionRequest", "claude_thinking" in ChatCompletionRequest.model_fields)
 check("tokenizer hook installed", getattr(tmm.TokenizerManager, "_keypolicy_context", False))
 
 # --- 2. context -------------------------------------------------------------
@@ -105,7 +106,8 @@ check("missing file falls back to the default", req("wide", 250_000)[0] == "400"
 # --- 3. effort ----------------------------------------------------------------
 with open(PATH, "w") as f:
     json.dump({"version": 1, "default": {"context": 169000},
-               "consumers": {"ocr": {"effort": "low"}, "quiet": {"effort": "none"}}}, f)
+               "consumers": {"ocr": {"effort": "low"}, "quiet": {"effort": "none"},
+                             "own": {"effort": "xhigh"}}}, f)
 time.sleep(1.1)
 
 from transformers import AutoTokenizer  # noqa: E402
@@ -140,17 +142,30 @@ def rendered_tokens(body, consumer, patched):
 
 
 XHIGH, MEDIUM, LOW, OFF = 53, 11, 41, 13
+# Default medium; a request gets at most max(its key's effort, medium).
 for body, consumer, before, after in [
-    ({}, None, XHIGH, XHIGH),
+    ({}, None, XHIGH, MEDIUM),                              # default
     ({"reasoning_effort": "low"}, None, XHIGH, LOW),
     ({"reasoning_effort": "medium"}, None, XHIGH, MEDIUM),
-    ({"reasoning_effort": "high"}, None, XHIGH, XHIGH),
+    ({"reasoning_effort": "high"}, None, XHIGH, MEDIUM),    # over the ceiling
     ({"reasoning_effort": "minimal"}, None, XHIGH, LOW),
     ({"chat_template_kwargs": {"reasoning_effort": "low"}}, None, XHIGH, LOW),
-    ({}, "ocr", XHIGH, LOW),                              # key default
-    ({"reasoning_effort": "xhigh"}, "ocr", XHIGH, XHIGH),  # request wins
+    ({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}, None, XHIGH, MEDIUM),
+    ({}, "ocr", XHIGH, LOW),                                # key's effort
+    ({"reasoning_effort": "medium"}, "ocr", XHIGH, MEDIUM),  # up to the default
+    ({"reasoning_effort": "xhigh"}, "ocr", XHIGH, MEDIUM),
     ({}, "quiet", XHIGH, OFF),
-    ({"reasoning_effort": "max"}, None, XHIGH, XHIGH),
+    ({"reasoning_effort": "max"}, None, XHIGH, MEDIUM),
+    ({}, "own", XHIGH, XHIGH),                              # a personal key
+    ({"reasoning_effort": "high"}, "own", XHIGH, XHIGH),
+    ({"reasoning_effort": "low"}, "own", XHIGH, LOW),
+    ({"reasoning_effort": "none"}, "own", None, OFF),
+    # Anthropic via the gateway: "enabled" arrives as reasoning_effort, "disabled" only as claude_thinking
+    ({"claude_thinking": {"type": "disabled"}}, None, None, OFF),
+    ({"claude_thinking": {"type": "disabled"}}, "own", None, OFF),
+    ({"claude_thinking": {"type": "enabled", "budget_tokens": 1024}, "reasoning_effort": "low"}, None, None, LOW),
+    ({"claude_thinking": {"type": "disabled"}, "reasoning_effort": "low"}, None, None, LOW),  # explicit wins
+    ({"claude_thinking": {"type": "adaptive"}}, None, None, MEDIUM),
 ]:
     if before is not None:
         b = rendered_tokens(body, consumer, patched=False)

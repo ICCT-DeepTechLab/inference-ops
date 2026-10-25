@@ -2,12 +2,14 @@
 
 > **This is `enginepatch-next/`, the development copy.** It is NOT mounted by any
 > replica. Patches 1-5 are identical to the live `../enginepatch/` (patch 5 live
-> 2026-10-14). Patch 6 (cache diagnostics) exists only here, not live yet.
-> Apply = copy into `../enginepatch/` right before a roll.
+> 2026-10-14). Patches 6 (cache diagnostics), R (key rotation) and 9 (dvina
+> resume) exist only here, not live yet; so does the installer change that
+> lets several patches share a module. Apply = copy into `../enginepatch/`
+> right before a roll.
 
 `PATCHES.md` draws each patch as a before/after flow.
 
-Six patches applied to the running engine without rebuilding the image or
+Seven patches (1-6 and 9) applied to the running engine without rebuilding the image or
 forking SGLang. 1 and 2 are for the image-token poisoning incident (read
 `../../docs/INCIDENT-2026-09-20-IMAGE-TOKEN-CASCADE.md` §3a first); 3 is for the
 2026-10-09 r0 crash (`../../tuning/docs/TRIAL_2026-10-09_PATCH3_KVRANGE.md`).
@@ -60,6 +62,33 @@ forking SGLang. 1 and 2 are for the image-token poisoning incident (read
    `SchedulerOutputStreamer.get_cached_tokens_details` adds a `diag` object to
    a finished request's details, which the request export already carries.
    `SGLANG_PATCH_CACHE_DIAG=0` turns it off.
+
+9. **dvina resume** (`resume.py`, not live). dvina's contract
+   (`docs/PROTOCOL.md` §1–2 in the dvina repository): `return_token_ids` on a
+   stream puts each step's token ids on its last chunk, and
+   `dvina_resume: {output_ids, prompt_tokens}` continues a cut turn after those
+   ids, as a request that arrives already retracted: prefill prompt + output,
+   decode on, usage cumulative, parsers replayed silently, HTTP 409 when the
+   prompt renders to a different length. `SGLANG_PATCH_RESUME=0` refuses
+   resumes. `PATCHES.md` §9 has the flow.
+
+10. **Priority lane** (`prioritylane.py`, live on r0 + r1 2026-10-22). Upstream priority
+   scheduling asserts unless `--schedule-policy` is fcfs or lof, and SPF ignores
+   `priority`; SPF stays, so the lane lives inside it. Patch 5 stamps every
+   request with its key's `priority` from the policy file (`low` -10, `normal` 0
+   default, `high` 10; the client's own value is overwritten). The SPF sort puts
+   priority first. While another key is active on the replica (a priority
+   >= 0 request seen in the last `SGLANG_PATCH_LANE_ACTIVE_S`, 600 s; health
+   probes do not count), a request with priority < 0 is admitted only while
+   fewer than `SGLANG_PATCH_LANE_LOW_MAX` (3) running requests are low, and
+   while that lane is full its requests are left out of SPF's chunk
+   reservation; a low request must also fit `SGLANG_PATCH_LANE_LOW_TOKENS`
+   (260,000) of low-lane context unless no other low request runs. Off-peak the low lane gets every seat (a fixed cap made
+   tenant-a wait for an empty seat on r1, 2026-10-22).
+   Nothing running is evicted; `--enable-priority-scheduling` stays off. With
+   every priority 0 the order is upstream's. `SGLANG_PATCH_LANE=0` turns it
+   off. `verify_lane.py` (38 checks, CPU); the live signs are
+   `[prioritylane] cap on` / `cap off` and `low-priority lane full` (at most once a minute).
 
 R. **Key rotation, temporary** (`_patch_auth`). SGLang takes one `--api-key`,
    and Caddy and Higress inject it on the way in, so a plain rotation leaves a
@@ -115,6 +144,9 @@ docker logs qwen36-27b-r0 2>&1 | grep sitecustomize
 #   [sitecustomize] reasoning effort: request, then key default, then server default
 #   [sitecustomize] per-key context from /opt/keypolicy/policy.json, default 169000
 #   [keypolicy] loaded: default context 169000, N consumer entries
+#   [sitecustomize] queue snapshot: scheduler answers GetInternalStateReq with the queue
+#   [sitecustomize] queue snapshot: GET /metrics/queue
+#   [sitecustomize] prefill parking: a priority < 0 prefill with >= 8192 tokens left yields ...
 # on the first big prefill chunk:
 #   [sitecustomize] fp8 prefill dequant path active (first M=4096, ...)
 # when patch 3 acts, at most once a minute:
@@ -195,13 +227,109 @@ WHERE diag_kv IS NOT NULL AND prompt_tokens > 20000
 GROUP BY consumer ORDER BY engine_loss DESC
 ```
 
+### Patch 9
+
+CPU, no GPU (`verify_resume.py`, command in its docstring): the hooks on the
+real classes; refusals; the real `Scheduler.init_req_max_new_tokens` on a
+real `Req` (output_ids, offsets, reasoning tokens, 409, max_tokens and a stop
+string across the cut); the real detokenizer and the alignment across every
+cut of an output with reasoning, Russian, Chinese, multi-token emoji and a
+qwen3_coder tool call, in both streaming modes; and the real
+`OpenAIServingChat.handle_request` with the real template and parsers: cut
+after every chunk group and resumed, the client sees exactly the uncut stream
+(51 of 51), with cumulative usage and no second role chunk.
+
+Live check on a drained replica, before any traffic: dvina's S0 harness
+(`spikes/s0-resume/` in the dvina repository) cuts and resumes real
+generations and compares them with uncut ones.
+
+### Patch 20
+
+CPU, no GPU (`verify_enginekey.py`, env SGLANG_ENGINE_API_KEY and
+SGLANG_API_KEY_ALT set): the middleware on the real `http_server.app`; with
+SGLang's real auth module on a small app: key 200, no key / wrong key 401,
+patch R's alternate key 200, /health and /metrics open, loopback open,
+admin-optional needs the key, admin-force 403 without an admin key, and fail
+closed without a key. Live: a request without the key from the engine network
+gets 401.
+
+### Patch 19
+
+Live only: after a start the boot log must not say `parallel_prompt_encode:
+tokenizers encode_batch runs serially`. Offline speed and id identity:
+`parallel_prompt_encode` against `tokenizer.encode` on 98K and 285K-token
+prompts with the real tokenizer (2026-10-26 numbers in PATCHES.md).
+
+### Patch 18
+
+CPU, no GPU (`verify_share.py`, section 8): the knob on the real
+`SchedulerInternalStateController`; set, out of range refused, reported in the
+tunables, no compact cache accepted without raising.
+
+### Patch 17
+
+CPU, no GPU (`verify_midsystem.py`, needs the HF cache mount): the hook on the
+real `OpenAIServingChat`; every placement rule, inputs untouched, list
+content; with the real Qwen3.8 template: the unpatched request still raises,
+the patched one renders, requests without mid-conversation system messages
+render byte for byte the same, turn 1 renders the same inside turn 2, and a
+system message after a tool result renders.
+
+### Patch 16
+
+CPU, no GPU (`verify_share.py`, section 7): the knob on the real
+`SchedulerInternalStateController`; on, off, out of range refused, the worker
+found one level in, no draft worker accepted without raising. GPU:
+`tuning/trial/bv_trial.py` on drained r1 (ABBA rounds through the knob).
+
+### Patch 15
+
+CPU, no GPU (`verify_share.py`, section 6): the hook on the real `Scheduler`;
+the size chosen from the measured rate, its bounds, alignment and every
+condition; the configured size restored after the step; the rate measured from
+patch 13's step clock; pressure by the oldest low wait; the knobs. GPU:
+`tuning/trial/chunk_trial.py` on drained r1.
+
+
+### Patch 13
+
+CPU, no GPU (`verify_share.py`): the hooks on the real `Scheduler` and
+`SchedulerInternalStateController`; when a deferral applies; how long, on a
+simulated step timeline with and without the overlap lag, share 0 / 0.5 / 1
+and the MAX_S cap; patch 12's park retried at the prefill decision; every
+knob through upstream's `set_internal_state` (range checks, unknown keys) and
+in the queue snapshot. GPU: `tuning/trial/p13_checks.py` and `park_trial.py`.
+
+### Patch 12
+
+CPU, no GPU (`verify_park.py`, command in its docstring): the hooks on the
+real `Scheduler`; the park decision on real `Req`s; a park through upstream's
+`checkpoint_kv_cache` and the real `Req.reset_for_retract`; the one-step hold,
+the resume (0 recomputed, or counted), the back-off, two chunks between parks,
+an abort during the hold, the snapshot's parked entry, and a normal chunked
+prompt left alone. GPU: `tuning/trial/P12_park.yml` on drained r1.
+
+### Patch 11
+
+CPU, no GPU (`verify_queuesnap.py`, command in its docstring): the real
+`Scheduler.get_internal_state` patched, on real `Req`s (queue order and ages,
+chunked prefill progress, prefill and decode batches, a retracted request,
+probes, KV and GDN); the reply through the real msgpack IPC codec; a failing
+snapshot; the endpoint's keys, 503 and 500 answers; the real
+`FanOutCommunicator` after a timeout; and `/metrics/queue` through the real
+app after upstream's Prometheus mount, with no API key.
+
+Live check after a roll: `curl -s http://qwen36-27b-r1:8002/metrics/queue`
+from a container on `qwen36-27b-backend` returns `"ok": true` and the
+running requests the router shows.
+
 ## Key rotation
 
 Engines first, senders second, old key retired last; every step keeps a key
 that every sender uses accepted by every replica.
 
 1. Generate the new key; in `.env` add `SGLANG_API_KEY_ALT=<new>` and keep
-   `SGLANG_API_KEY=<old>`. `secrets/seal.sh` (iict-inference).
+   `SGLANG_API_KEY=<old>`. `secrets/seal.sh` (the private repository).
 2. Roll r1, then r0, the usual way (drain, finish in-flight, recreate). Each
    logs `key rotation: a second engine key is also accepted`; a request with
    the new key straight to the rolled replica answers 200.
