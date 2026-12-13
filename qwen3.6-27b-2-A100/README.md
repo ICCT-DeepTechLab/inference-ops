@@ -52,11 +52,19 @@ docker compose -f docker-compose.yml -f docker-compose.metrics.yml up -d
 docker compose -f docker-compose.yml -f docker-compose.metrics.yml ps
 ```
 
-`qwen4-35b` uses `local/sglang:qwen4-sm80-v5`, built locally from sglang main
-plus SM80 fixes that are not upstream yet (block-FP8 MoE on Marlin, split-K
-Marlin for small batches, QSA split-KV decode on Triton, PLE byte decode). The
-image is not published; the service header in `docker-compose.yml` records
-what is in it and how it was measured.
+`qwen4-35b` uses `local/sglang:qwen4-sm80-v5`, built from
+[ICCT-DeepTechLab/sglang](https://github.com/ICCT-DeepTechLab/sglang)
+(branch `qwen4-sm80`, release `qwen4-sm80-v5`): sglang main plus SM80 fixes
+that are not upstream yet (block-FP8 MoE on Marlin, split-K Marlin for small
+batches, QSA split-KV decode on Triton, PLE byte decode). Build it with
+
+```bash
+git clone -b qwen4-sm80 https://github.com/ICCT-DeepTechLab/sglang.git && cd sglang
+docker build -f docker/qwen4-sm80.Dockerfile -t local/sglang:qwen4-sm80-v5 .
+```
+
+The service header in `docker-compose.yml` records what is in it and how it
+was measured.
 
 ## How a request is served
 

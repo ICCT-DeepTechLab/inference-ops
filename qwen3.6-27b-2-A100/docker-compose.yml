@@ -1393,7 +1393,8 @@ services:
   # ---------------------------------------------------------------------------
   # Qwen4-35B-A3B-FP8 (2026-12-06) on GPU1. GPU1 runs this or r1 (compose
   # profile "r1"), never both.
-  # Image: a local build, upstream sglang plus SM80 fixes not upstream yet:
+  # Image: built from github.com/ICCT-DeepTechLab/sglang branch qwen4-sm80
+  # (docker/qwen4-sm80.Dockerfile): upstream sglang plus SM80 fixes not upstream yet:
   #   - block-FP8 MoE on Marlin W8A16 (Triton FP8 needs fp8e4nv, not on SM80)
   #   - PLE embedding offload with FP8 rows decoded from bytes; QSA decode on Triton
   #   - v3 (2026-12-12): QSA verify/draft attention on a split-KV Triton kernel
