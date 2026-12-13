@@ -1,7 +1,5 @@
-# Secrets. The glob matters: deploy/init-langfuse.sh and
-# apply-clickhouse-retention.sh both write .env.bak before editing in place,
-# and `.env` alone does not cover it — a backup full of live credentials was
-# sitting untracked-but-committable until this was widened.
+# Secrets. The glob matters: scripts that edit .env in place write .env.bak,
+# and `.env` alone does not cover it.
 .env
 .env.*
 merged.yml
@@ -18,9 +16,7 @@ grafana_data/
 __pycache__/
 *.pyc
 
-# Rendered from .env by deploy/render-prometheus-secrets.sh
 prometheus/secrets/
 
-# Caddy source-address allowlists (operator addresses); shape in
-# caddy/allowlists.caddy.example
-caddy/private/
+# Engine patch 5 policy (KEYPOLICY_DIR default)
+keypolicy/

@@ -38,8 +38,8 @@ forking SGLang. 1 and 2 are for the image-token poisoning incident (read
    turns it off; `_MIN_M` and `_SCRATCH` tune it.
 5. **Per-key context window and reasoning effort** (`keypolicy.py`, 2026-10-14).
    The engines serve the model's full 262,144 window; each request is held to
-   its key's window from `/opt/keypolicy/policy.json`, which keymgr writes
-   (`/policy` → context, effort), with the same two checks and error texts as
+   its key's window from `/opt/keypolicy/policy.json`, which the key-management
+   side writes (context, effort), with the same two checks and error texts as
    upstream. Everyone without an entry, every unlabelled request and every
    request while the file is missing gets `KEYPOLICY_DEFAULT_CONTEXT` (169000).
    A request without `max_tokens` gets `window - prompt - 1`, as the scheduler
@@ -329,16 +329,13 @@ Engines first, senders second, old key retired last; every step keeps a key
 that every sender uses accepted by every replica.
 
 1. Generate the new key; in `.env` add `SGLANG_API_KEY_ALT=<new>` and keep
-   `SGLANG_API_KEY=<old>`. `secrets/seal.sh` (the private repository).
+   `SGLANG_API_KEY=<old>`.
 2. Roll r1, then r0, the usual way (drain, finish in-flight, recreate). Each
    logs `key rotation: a second engine key is also accepted`; a request with
    the new key straight to the rolled replica answers 200.
 3. Switch the senders: `.env` `SGLANG_API_KEY=<new>`, `SGLANG_API_KEY_ALT=<old>`,
-   seal. Higress: `gateway/apply.sh` (hot, no restart). Caddy reads
-   the key from its environment, so it needs `docker compose up -d --no-deps`
-   on its service, which cuts edge streams: do it while the engines are idle.
-   Benchmarks read `.env` at run time.
-4. Once Caddy and Higress send the new key: remove `SGLANG_API_KEY_ALT`, seal;
+   then point the gateway at the new key. Benchmarks read `.env` at run time.
+4. Once every sender uses the new key: remove `SGLANG_API_KEY_ALT`;
    each replica stops accepting the old key at its next roll.
 
 The old key stays in the engines' startup logs and `logs-archive/` (the

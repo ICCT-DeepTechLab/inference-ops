@@ -1,4 +1,4 @@
-"""Patch 11: the queue on demand, for the bot's live view.
+"""Patch 11: the queue on demand, for a live queue view.
 
 What a replica holds right now: the waiting queue in its current run order,
 the running batch, the continuing chunked prefill, KV and GDN-slot use, and

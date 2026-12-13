@@ -1,266 +1,131 @@
-# Qwen3.8-27B on 2×A100 — SGLang Inference Node
+# Qwen on 2×A100 — SGLang inference node
 
-Private deployment serving `Qwen/Qwen3.8-27B` (BF16) with SGLang on a single
-host with two A100 80GB PCIe GPUs. Two independent `TP=1` replicas (one per
-GPU, no P2P) sit behind a `cache_aware` SGLang router, which is exposed to the
-outside world only through a Caddy edge gateway.
+Engine settings, engine patches, metrics and tuning records for one host with
+two A100 80GB PCIe GPUs (no P2P):
 
-> **Names still say `qwen36`.** Containers, networks, the router, the Caddy
-> upstream and the API-visible `--served-model-name` all remain `qwen36-27b`
-> after the 2026-08-15 move to Qwen3.8-27B. Deliberate: the name has ~194
-> references across compose, `Caddyfile`, `grafana/`, `prometheus/` and
-> `benchmarks/`, and renaming the services would make a replica-by-replica
-> roll impossible. Clients still request model `qwen36-27b`. **Read
-> `--model-path`, not the container name, to know which weights are loaded.**
-> See [`tuning/docs/UPGRADE_QWEN3.8.md`](tuning/docs/UPGRADE_QWEN3.8.md).
+| GPU | Service | Model | Serving |
+|---|---|---|---|
+| GPU0 | `qwen36-27b-r0` behind `qwen36-27b-router` | `Qwen/Qwen3.8-27B-FP8` (W8A16 Marlin) | DFlash2 drafter (`incoai/Qwen3.8-27B-DFlash2`), HiCache host tier, `cache_aware` router |
+| GPU1 | `qwen4-35b` | `Qwen/Qwen4-35B-A3B-FP8` | NEXTN 3 steps / 4 draft tokens, local SM80 build of sglang main |
 
-The deployment is assembled from **four compose files** in one project:
+GPU1 ran the second Qwen3.8 replica (`qwen36-27b-r1`) until 2026-12-06. That
+service is still defined but parked behind the compose profile `r1`; GPU1 runs
+`qwen4-35b` or r1, never both.
+
+**Not in this repo:** the gateway in front (TLS, client keys, quotas, rate
+limits), key management, alert delivery and the per-request usage store. The
+engines publish no host ports; a gateway on the `gwr` network reaches the
+router at `http://qwen36-27b-router:8000` and Qwen4 at `http://qwen4-35b:8005`.
+
+> **Names still say `qwen36`.** Containers, networks, the router and the
+> API-visible `--served-model-name` remain `qwen36-27b` after the 2026-08-15
+> move to Qwen3.8-27B: renaming the services would make a replica-by-replica
+> roll impossible. **Read `--model-path`, not the container name, to know which
+> weights are loaded.** See [`tuning/docs/UPGRADE_QWEN3.8.md`](tuning/docs/UPGRADE_QWEN3.8.md).
+
+## Compose files
 
 | File | What it adds |
 |---|---|
-| `docker-compose.yml` | inference tier: 2 workers, router, Caddy |
-| `docker-compose.metrics.yml` | observability: Prometheus, Grafana, node-exporter, DCGM |
-| `docker-compose.clickhouse.yml` | ClickHouse: per-request usage records (`engine.requests`, `gateway.requests`) and the exact usage aggregates |
-| `docker-compose.embedder.yml` | **separate project** — TEI CPU embedding co-tenant |
+| `docker-compose.yml` | engines: r0, the router, qwen4-35b (r1 behind profile `r1`) |
+| `docker-compose.metrics.yml` | Prometheus, Grafana, node-exporter, DCGM exporter |
+| `docker-compose.embedder.yml` | **separate project**: TEI CPU embeddings |
 
-> **Compose rule — always pass the project files together:**
+> **Compose rule: pass the project files together.**
 > ```bash
 > docker compose -f docker-compose.yml -f docker-compose.metrics.yml <cmd>
-> # + -f docker-compose.clickhouse.yml for ClickHouse
 > ```
-> The overlays share the project network and volumes; running compose with a
-> single file lets them be treated as orphans.
-
-## How it fits together
-
-Three layers, each a loop. The request loop runs per request, the model loop
-runs per forward pass inside it, and the observability loop runs on human
-timescales and feeds back into the settings the other two obey.
-
-```text
-┌─ LAYER 1 ─ EDGE & ROUTING ───────────────────── one pass per request ──────┐
-│                                                                            │
-│   client                                                                   │
-│     │  HTTPS + per-consumer key                                            │
-│     ▼                                                                      │
-│   caddy :443            TLS · 16 MB body cap                               │
-│     ▼                                                                      │
-│   higress gateway       key-auth · token quota · rate limit  │             │
-│     │                   ── rejects here never reach SGLang ──┐             │
-│     ▼                                                        │             │
-│   sgl-router            cache_aware · injects `traceparent`  │             │
-│     │                                                        │             │
-│     ├──────────────┬───────────────────────────────────┐     │             │
-│     ▼              ▼                                   │     │             │
-│   r0 (GPU0)      r1 (GPU1)      TP=1 each, no P2P      │     │             │
-│     │              │                                   │     │             │
-└─────┼──────────────┼───────────────────────────────────┼─────┼─────────────┘
-      │              │                                   │     │
-      ▼              ▼                                   │     │
-┌─ LAYER 2 ─ MODEL WORK ────────────────── one pass per token step ──────────┐
-│                                                                       │    │
-│   ┌──────────────────────────────────────────────────────────────┐    │    │
-│   │  SCHEDULE      max-running-requests 4                        │    │    │
-│   │     │          continuous batching                           │    │    │
-│   │     ▼                                                        │    │    │
-│   │  PREFILL ──────► radix prefix cache ──► reuse or compute     │    │    │
-│   │     │            + HiCache host tier    cached tokens skip   │    │    │
-│   │     ▼                                   prefill entirely     │    │    │
-│   │  DECODE LOOP ◄───────────────────────────────────┐           │    │    │
-│   │     │  DFlash2 drafter: block of 8, one pass     │           │    │    │
-│   │     │  verify in ONE forward pass ───────────────┘           │    │    │
-│   │     │  accepted ≈ N tokens for the cost of 1 pass            │    │    │
-│   │     ▼                                                        │    │    │
-│   │  KV POOL       182,528 tokens · mem-fraction-static 0.94     │    │    │
-│   │     │          flashinfer attention · CUDA graph bs 1-4      │    │    │
-│   │     ▼                                                        │    │    │
-│   │  STREAM ───► SSE tokens back up through router and Caddy     │    │    │
-│   └──────────────────────────────────────────────────────────────┘    │    │
-│                                                                       │    │
-│   Bandwidth-bound: ~50ms per forward pass is weight movement, not     │    │
-│   math. Only bytes-moved-per-pass changes the number — which is why   │    │
-│   DFlash2 (fewer bytes per step) won and host-side tweaks did not.    │    │
-└───────────────────────────────────────────────────────────────────────┼────┘
-                                                                        │
-        metrics (pull, 5-30s)    per-request records (file, async) ─────┘
-              │                              │
-              ▼                              ▼
-┌─ LAYER 3 ─ OBSERVABILITY ─────────────── the loop that changes things ─────┐
-│                                                                            │
-│   prometheus ◄── scrapes ── workers · router · caddy · dcgm · node         │
-│      │                      clickhouse · redis ledger · keymgr · self   │
-│      │                                                                     │
-│      │              vector ◄── engine request files + gateway access log   │
-│      │                │                                                    │
-│      │                ▼                                                    │
-│      │              clickhouse   engine.requests · gateway.requests        │
-│      │                │  exact per-consumer sums, scraped as gauges        │
-│      ◄────────────────┘                                                    │
-│      ▼                                                                     │
-│   grafana · keymgr · alertmanager                                       │
-│      │   dashboards: overview · sglang · router · gpu · host · edge ·      │
-│      │               usage & quota · gateway                               │
-│      ▼                                                                     │
-│   a human reads a regression                                               │
-│      │                                                                     │
-│      ▼                                                                     │
-│   change a setting in docker-compose.yml / Caddyfile / config.d            │
-│      │                                                                     │
-│      ▼                                                                     │
-│   deploy/roll-replica.sh  ── one replica at a time, peer stays serving     │
-│      │                                                                     │
-│      └────────────────► back into LAYER 1 and LAYER 2 ─────────────────────┘
-└────────────────────────────────────────────────────────────────────────────┘
-```
-
-**Reading the three loops**
-
-| Loop | Period | Closes when |
-|---|---|---|
-| Request | ms–minutes | tokens finish streaming back to the client |
-| Model work | ~50 ms | a forward pass verifies its draft tokens and appends to the KV pool |
-| Observability | hours–weeks | a measurement changes a setting, and a rolled replica proves it |
-
-The third loop is the reason the other two are worth instrumenting: every entry
-in *Current optimization state* below arrived through it, and the tuning
-campaign under `tuning/` is that loop run deliberately.
-
-Each layer has exactly one blind spot the layer below cannot see, which is why
-all three are instrumented separately:
-
-- **Caddy and the gateway** see requests that never reach SGLang — TLS
-  failures, 401s from a wrong key, quota refusals. On the engine dashboards
-  those look like *silence*.
-- **The engine** sees queueing, prefill, decode and cache behaviour per
-  request, which no edge metric can decompose.
-- **The per-request records** — one row per request from the engine and one
-  from the gateway, joined exactly on the response id — answer "where
-  did those 400 ms go" (queue, prefill, decode, cache split) for one request,
-  and give exact per-key usage. See `docs/METRICS-ECOSYSTEM.md`.
+> The overlay shares the project's networks and volumes; running compose with a
+> single file lets the other file's services be treated as orphans.
 
 ## Quick start
 
 ```bash
-# 1. secrets — create .env with at minimum:
-#    SGLANG_API_KEY, EDGE_API_KEY, HF_TOKEN, GRAFANA_ADMIN_USER/PASSWORD,
-#    and the public hostnames: EDGE_HOST_* + ACME_CONTACT + GRAFANA_PUBLIC_URL
-#    (full var list in docs/ARCHITECTURE.md)
-
-# 2. start the stack, then create the usage tables and the scrape secret
-docker compose -f docker-compose.yml -f docker-compose.metrics.yml -f docker-compose.clickhouse.yml up -d
-./deploy/apply-gateway-schema.sh && ./deploy/apply-engine-schema.sh
-./deploy/render-prometheus-secrets.sh
-
-# 3. verify
-docker compose -f docker-compose.yml -f docker-compose.metrics.yml -f docker-compose.clickhouse.yml ps
-./deploy/test-usage-sql.sh
+# 1. .env with at least SGLANG_API_KEY, HF_TOKEN, GRAFANA_ADMIN_USER/PASSWORD.
+#    Optional KEYPOLICY_DIR: directory holding policy.json for engine patch 5
+#    (per-key context and reasoning effort); default ./keypolicy, missing = defaults.
+# 2. external networks, once
+docker network create --internal gwr
+docker network create qwen36-27b-engines
+# 3. start
+docker compose -f docker-compose.yml -f docker-compose.metrics.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.metrics.yml ps
 ```
+
+`qwen4-35b` uses `local/sglang:qwen4-sm80-v5`, built locally from sglang main
+plus SM80 fixes that are not upstream yet (block-FP8 MoE on Marlin, split-K
+Marlin for small batches, QSA split-KV decode on Triton, PLE byte decode). The
+image is not published; the service header in `docker-compose.yml` records
+what is in it and how it was measured.
+
+## How a request is served
+
+```text
+gateway (not here) ──gwr──┬──► qwen36-27b-router :8000  cache_aware
+                          │        └──► r0 :8001 (GPU0)   Qwen3.8-27B-FP8 + DFlash2, HiCache
+                          └──► qwen4-35b :8005 (GPU1)     Qwen4-35B-A3B-FP8 + NEXTN 3/4
+
+prometheus ──qwen36-27b-engines──► r0 · router · qwen4-35b      (5 s)
+           ──qwen36-27b-backend──► dcgm · node-exporter · self
+grafana ◄── prometheus     dashboards: overview · sglang · router · gpu · host
+```
+
+Decode is bandwidth-bound: at batch size 1 most of a forward pass is weight
+movement, so speculative decoding (more tokens per pass) and kernels that move
+fewer bytes per pass are what change the number. Host-side tweaks did not.
+
+## Engine patches
+
+The pinned images are patched at import time through `sitecustomize.py`
+(mounted read-only at `/opt/enginepatch`), so no image rebuild is needed:
+
+- [`deploy/enginepatch/`](deploy/enginepatch/README.md): Qwen3.8 replicas.
+  [`PATCHES.md`](deploy/enginepatch/PATCHES.md) lists every patch with its
+  failure mode and test. `enginepatch-next/` is the next set under test.
+- [`deploy/qwen4-patch/`](deploy/qwen4-patch/sitecustomize.py): qwen4-35b.
+  Patch 11 serves the waiting queue at `GET /metrics/queue`. Patch 12 sets the
+  model card's no-thinking sampling defaults and stops requests whose output
+  repeats itself (`sglang:loopguard_stops_total`).
+
+## Metrics and alerts
+
+- `prometheus/prometheus.yml`: scrape jobs `sglang-workers` (r0),
+  `sglang-qwen4`, `sglang-router`, `dcgm`, `node`, `prometheus`.
+- `prometheus/alerts.yml`: target down, GPU temperature and XID, host disk and
+  memory, and the qwen4 group (stalled, KV saturated, repetition stops,
+  30k+ token generations).
+- `prometheus/rules.yml`: serving path, i.e. a replica that holds a queue and
+  computes nothing, and router circuit breakers.
+- Unit tests: `promtool test rules prometheus/serving_rules_test.yml prometheus/qwen4_alerts_test.yml`.
+- There is no `alerting:` block: point Prometheus at your own Alertmanager.
+- Grafana and Prometheus bind to `127.0.0.1` only; reach them over an SSH tunnel.
 
 ## Documentation
 
-The in-repo `docs/` directory is the operational manual for this node:
-
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — host topology, networks,
-  every service with its endpoint, request data flow, env vars
-- **[docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)** — Prometheus scrape
-  config, Grafana dashboards, alert rules (Prometheus-native + Grafana SLO),
-  SSH-tunnel access
-- **[docs/OPERATIONS.md](docs/OPERATIONS.md)** — daily ops: health checks,
-  rolling a replica, logs, rollback, troubleshooting
-- **[docs/METRICS-ECOSYSTEM.md](docs/METRICS-ECOSYSTEM.md)** — which store
-  answers which question: ledger, per-request records, exact usage gauges
-- **[docs/opencode-skills/](docs/opencode-skills/README.md)** — OpenCode skills
-  a customer installs alongside that config; `image-batches` reads large image
-  sets in subagent batches within the 4 MB body / 16-image / 2 MP limits
-- **[docs/INCIDENT-2026-09-20-IMAGE-TOKEN-CASCADE.md](docs/INCIDENT-2026-09-20-IMAGE-TOKEN-CASCADE.md)**
-  — one malformed image prompt 500s on every replica, and the router's default
-  retries × circuit breaker turn it into a fleet-wide 503. Why the shape is
-  independent of the routing policy, and the three-clock trap in the logs
-
-- **[tuning/docs/UPGRADE_QWEN3.8.md](tuning/docs/UPGRADE_QWEN3.8.md)** —
-  2026-08-15 Qwen3.6 → Qwen3.8 weights swap: why no engine change, why the
-  vendor `qwen38-27b-cu129` image was rejected, the two chat-template
-  behaviour changes and the flag that pins them, boot gates, rollback
-
-Tuning campaign material lives in its own tree: [`tuning/README.md`](tuning/README.md),
-results and decision records under `tuning/docs/` and `tuning/results/`.
+- [docs/OPERATIONS.md](docs/OPERATIONS.md): health checks, rolling a replica,
+  logs, rollback, known warnings.
+- [docs/INCIDENT-2026-09-20-IMAGE-TOKEN-CASCADE.md](docs/INCIDENT-2026-09-20-IMAGE-TOKEN-CASCADE.md):
+  one malformed image prompt fails with a 500 on every replica, and the
+  router's default retries and circuit breaker turn that into a fleet-wide 503.
+- [tuning/README.md](tuning/README.md): the tuning campaign; decision records
+  in `tuning/docs/`, results in `tuning/results/`.
+- `benchmarks/`: latency and throughput harnesses.
 
 ## Layout
 
 ```text
 .
-├── docker-compose.yml            # inference tier (workers, router, Caddy)
+├── docker-compose.yml            # engines: r0, router, qwen4-35b (r1 parked)
 ├── docker-compose.metrics.yml    # Prometheus + Grafana + exporters
-├── docker-compose.clickhouse.yml # ClickHouse: per-request records, exact usage
 ├── docker-compose.embedder.yml   # TEI CPU embedding (separate project)
-├── Caddyfile.example             # edge gateway manual (production file is private)
 ├── deploy/
 │   ├── roll-replica.sh           # zero-downtime single-replica roll
-│   ├── apply-engine-schema.sh    # engine.requests table
-│   ├── render-engine-metrics-handler.sh  # SQL -> ClickHouse HTTP handler
-│   ├── test-usage-sql.sh         # SQL regression cases
-│   └── apply-clickhouse-retention.sh   # one-time system-log TTLs
-├── grafana/
-│   └── provisioning/             # datasource, dashboards, alert rules
-├── prometheus/
-│   ├── prometheus.yml            # scrape config
-│   └── alerts.yml                # Prometheus-native alert rules
-├── vector/                       # access log + engine records -> ClickHouse
-├── clickhouse/
-│   ├── engine-requests.sql       # per-request engine records
-│   ├── engine-usage-metrics.sql  # exact per-consumer aggregates (Prometheus format)
-│   ├── users.d/                  # read-only scrape and admin-svc users
-│   └── config.d/                 # log rotation, TTLs, :9363 metrics, usage handler
-├── docs/                         # this node's operational manual
+│   ├── drain-replica.sh          # take a replica out of the router
+│   ├── enginepatch/              # Qwen3.8 engine patches (sitecustomize)
+│   └── qwen4-patch/              # Qwen4 engine patches 11-12
+├── grafana/provisioning/         # datasource, dashboards, alert rules
+├── prometheus/                   # scrape config, rules, rule tests
+├── docs/                         # operations manual, incident write-up
 ├── benchmarks/                   # latency/throughput harnesses
-├── tuning/                       # kernel/flag tuning campaign
-├── logs/                         # runtime log bind mounts (gitignored)
-└── langfuse-data/clickhouse/     # ClickHouse data (gitignored; path kept from the Langfuse era)
+└── tuning/                       # kernel/flag tuning campaign
 ```
-
-## Service inventory (one line each)
-
-- `qwen36-27b-r0` / `qwen36-27b-r1` — SGLang `TP=1` replicas, GPU0/GPU1,
-  DFlash2 speculative decoding, Mamba radix prefix caching + HiCache host tier
-- `qwen36-27b-router` — SGLang model-gateway, `cache_aware`, OpenAI API
-- `caddy` — TLS termination, edge-auth key swap, unbounded body size (only host ports)
-- `prometheus` — 9 scrape targets, 30d/20GB retention, 16 alert rules, hot reload
-- `grafana` — 7 dashboards (overview/sglang/router/gpu/host/edge/pipeline), SLO rules
-- `node-exporter` — host CPU/RAM/disk/network
-- `dcgm-exporter` — per-GPU utilisation/memory/power/occupancy
-- `qwen36-27b-langfuse-clickhouse` — ClickHouse (name kept from the Langfuse era): `engine.requests`, `gateway.requests`, `/engine_usage_metrics`
-- `qwen36-27b-vector` — ships the gateway access log and the engine's per-request files to ClickHouse
-- `qwen3-emb` — TEI CPU embeddings (separate project, joins `edge` only)
-
-## Current optimization state (2026-09-13)
-
-```text
-2× TP=1 replicas            yes        no GPU P2P on this host
-DFlash2 drafter             block 8, fp8 draft KV   tuning/docs/HICACHE_DFLASH2.md
-mem-fraction-static         0.94       KV pool 182,528 tokens / replica
-chunked prefill             4096       DFlash2 leaves ~2.9 GB headroom
-context-length              169,000
-max-running-requests        4          decode CUDA graph bs [1,2,3,4]
-attention backend           flashinfer
-prefix caching              radix tree, mamba extra_buffer
-router policy               cache_aware --balance-abs-threshold 2
-only host ports             80/443     Caddy; everything else loopback-only
-HiCache                     ratio 3    ~52 GB pinned host RAM / replica
-request records             --export-metrics-to-file -> Vector -> ClickHouse (no prompt text)
-tracing                     off (Langfuse and OTLP removed 2026-09-14)
-clickhouse retention        3d diagnostics / 7d audit, logs capped at ~130 MB
-```
-
-## External access
-
-Caddy publishes 80/443 and is the only service with host ports. Inference is
-served only through an LLM gateway with per-consumer keys.
-
-**The production edge is not in this repo**: sites, access rules, keys and the
-key-management services are kept private. `Caddyfile.example` is a manual of
-the mechanics (env-driven site addresses, credential-free access log, edge
-header stripping, OpenAI-shaped error bodies, SSE passthrough); copy it to
-`Caddyfile` and adapt it.
-
-Everything else binds to `127.0.0.1` on the host and is reached over an SSH
-tunnel (see [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)).

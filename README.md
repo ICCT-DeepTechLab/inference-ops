@@ -40,6 +40,12 @@ Small-to-medium models for single-GPU or multi-GPU NVIDIA deployments.
 |---|---|---|---|
 | `qwen3.6-35B-A3B/` | Qwen3.6-35B-A3B-FP8 | vLLM nightly | 4× RTX A4000 (64 GB total VRAM) |
 
+### Qwen3.8 + Qwen4 — 2× A100 80GB PCIe
+
+| Directory | Models | Engine | Notes |
+|---|---|---|---|
+| `qwen3.6-27b-2-A100/` | Qwen3.8-27B-FP8, Qwen4-35B-A3B-FP8 | SGLang (pinned image; local SM80 build for Qwen4) | DFlash2 and NEXTN speculative decoding, HiCache, cache-aware router, import-time engine patches, Prometheus rules with promtool tests |
+
 ### Qwen3.6-27B — AMD Instinct (MI300X / MI350X)
 
 Large dense hybrid (GDN + attention) models on AMD CDNA3/CDNA4. All configs include full observability (Prometheus + AMD Device Metrics Exporter + Grafana).

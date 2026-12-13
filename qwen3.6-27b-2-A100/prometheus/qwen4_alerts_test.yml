@@ -1,0 +1,50 @@
+# Unit tests for the qwen4 loop alerts in alerts.yml --
+#   promtool test rules prometheus/qwen4_alerts_test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - interval: 1m
+    name: a loop stop fires the info alert, then clears
+    input_series:
+      - series: 'sglang:loopguard_stops_total{job="sglang-qwen4",instance="qwen4-35b:8005"}'
+        values: '0x10 1x50'
+    alert_rule_test:
+      - alertname: Qwen4RepetitionLoopStopped
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: Qwen4RepetitionLoopStopped
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels: {severity: info, node: a100, job: sglang-qwen4, instance: "qwen4-35b:8005"}
+            exp_annotations:
+              summary: "qwen4 stopped 1 looping request(s) in 30 min"
+              description: "The repetition stop ended requests whose output repeated itself. grep loopguard in the qwen4-35b log for the rid."
+      - alertname: Qwen4RepetitionLoopStopped
+        eval_time: 55m
+        exp_alerts: []
+
+  - interval: 1m
+    name: a 30k+ generation fires, ordinary ones do not
+    input_series:
+      # 0-10m: two ordinary requests; at 20m one request lands above the 30000 bucket.
+      - series: 'sglang:generation_tokens_histogram_count{job="sglang-qwen4",instance="qwen4-35b:8005"}'
+        values: '0 1 2x18 3x40'
+      - series: 'sglang:generation_tokens_histogram_bucket{job="sglang-qwen4",instance="qwen4-35b:8005",le="30000.0"}'
+        values: '0 1 2x58'
+    alert_rule_test:
+      - alertname: Qwen4VeryLongGeneration
+        eval_time: 10m
+        exp_alerts: []
+      - alertname: Qwen4VeryLongGeneration
+        eval_time: 25m
+        exp_alerts:
+          - exp_labels: {severity: warning, node: a100}
+            exp_annotations:
+              summary: "qwen4 generated 30k+ tokens for a request in the last 30 min"
+              description: "Likely a repetition loop the stop missed. request-metrics logs (finish_reason length) name the request and key."
+      - alertname: Qwen4VeryLongGeneration
+        eval_time: 59m
+        exp_alerts: []

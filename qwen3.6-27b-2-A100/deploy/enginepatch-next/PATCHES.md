@@ -206,7 +206,7 @@ Live, median cold-prefill tok/s:
 Wraps `OpenAIServingChat._convert_to_internal_request` and `_process_messages`
 (`entrypoints/openai/serving_chat.py`), and `TokenizerManager._validate_one_request`
 (`managers/tokenizer_manager.py`). Policy from `keypolicy.py`, file written by
-keymgr.
+the key-management side (not in this repo).
 
 **Before**
 ```
@@ -406,7 +406,7 @@ engine directly (dvina's legs) reach it.
 ## 11. Queue on demand (observe only)
 
 Wraps `Scheduler.get_internal_state` (`managers/scheduler.py`) and adds `GET /metrics/queue`
-to the app in `entrypoints/http_server.py`; logic in `queuesnap.py`. Feeds the bot's live
+to the app in `entrypoints/http_server.py`; logic in `queuesnap.py`. Feeds a live queue
 view (`tuning/docs/QUEUE_MONITORING_PLAN_2026-10-25.md`).
 
 **Before:** per-replica totals only (`sglang:num_queue_reqs`, `/v1/loads`). A request's queue

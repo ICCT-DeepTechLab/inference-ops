@@ -23,44 +23,16 @@ global:
   # metrics to a shared target, without editing every rule again.
   external_labels:
     node: a100
-    # STAGE D: the same pair Vector writes into `gateway.requests`, so metrics
-    # and the access log agree on what identifies this deployment and a query
-    # can carry the same predicate across both.
     stack: qwen36-27b
 
-# Prometheus-native alerting rules (infra-level: endpoint up, GPU health).
-# Grafana owns the app-level SLO alerts (latency, KV pool, radix hit rate).
+# Prometheus-native rules. alerts.yml: endpoint liveness, GPU and host health,
+# qwen4. rules.yml: the serving path (engines, router). Grafana owns the
+# app-level SLO alerts (latency, KV pool, radix hit rate).
+#
+# No `alerting:` block here: route these to whatever Alertmanager you run.
 rule_files:
   - /etc/prometheus/alerts.yml
-  # Recording rules for per-consumer usage, plus the quota alerts that depend on
-  # them. Split out so alerts.yml stays readable as the operational contract.
   - /etc/prometheus/rules.yml
-  # side-svc (a side service): list freshness and failed downloads. /opt/side-svc, deploy/prometheus/.
-  - /etc/prometheus/side-svc-alerts.yml
-
-# -----------------------------------------------------------------------------
-# Alert DELIVERY. Added 2026-09-04, and its absence was the most consequential
-# gap in this file.
-#
-# Until now every rule below evaluated correctly and notified nobody: there was
-# no alerting block, no Alertmanager, and the Grafana SLO rules were
-# evaluation-only with no contact point. A Langfuse ingest outage ran ~14 hours
-# with TraceExportFailing firing the whole time. Evaluation is not monitoring.
-#
-# Alertmanager is on `edge` rather than the backend because it has to reach
-# keymgr, which lives there; see the service comment in
-# docker-compose.metrics.yml for why the bot must NOT be moved to the backend
-# instead. Prometheus already spans both networks, so it reaches this either way.
-#
-# Delivery is push-with-retry from here: an Alertmanager that is down or
-# restarting costs the notifications for that window and nothing else. No rule
-# evaluation depends on it.
-# -----------------------------------------------------------------------------
-alerting:
-  alertmanagers:
-    - static_configs:
-        - targets:
-            - qwen36-27b-alertmanager:9093
 
 scrape_configs:
   # ---------------------------------------------------------------------------
@@ -80,13 +52,27 @@ scrape_configs:
     static_configs:
       - targets:
           - qwen36-27b-r0:8001
-          - qwen36-27b-r1:8002
+          # qwen36-27b-r1:8002 is stopped (compose profile "r1", GPU1 runs qwen4);
+          # add it back when r1 runs again, or PrometheusTargetDown fires for nothing.
         labels:
           node: a100
           model: qwen36-27b
     # authorization:
     #   type: Bearer
     #   credentials_file: /etc/prometheus/sglang_api_key
+
+  # Qwen4-35B on GPU1 (own SM80 build), served by the gateway directly, not
+  # the router. Its own job so rules over sglang-workers stay Qwen3.8 only.
+  # /metrics needs no key; reached over qwen36-27b-engines.
+  - job_name: sglang-qwen4
+    metrics_path: /metrics
+    scrape_interval: 5s
+    static_configs:
+      - targets:
+          - qwen4-35b:8005
+        labels:
+          node: a100
+          model: qwen4-35b
 
   # ---------------------------------------------------------------------------
   # sgl-router — queueing / routing / per-worker dispatch metrics
@@ -123,276 +109,6 @@ scrape_configs:
     static_configs:
       - targets:
           - qwen36-27b-node-exporter:9100
-        labels:
-          node: a100
-
-  # ---------------------------------------------------------------------------
-  # Caddy — the edge itself
-  #
-  # The only job that sees requests which never reach SGLang: TLS handshake
-  # failures and 401s from a wrong edge key terminate at Caddy, so they are
-  # invisible everywhere else in this file. (There is no longer a body cap —
-  # removed 2026-08-15 for OCR image payloads — so 413s no longer appear here.)
-  # A client-side outage that looks like "no traffic" on the engine dashboards
-  # shows up here as a 401 rate.
-  #
-  # Reached over the `edge` network (Prometheus is attached to both). Requires
-  # `servers { metrics }` in the Caddyfile global options — without it this
-  # target is up but serves only process and config gauges.
-  # ---------------------------------------------------------------------------
-  # ---------------------------------------------------------------------------
-  # Higress AI gateway — the PAID edge (EDGE_HOST_GATEWAY).
-  #
-  # Port 15020 is pilot-agent's MERGED metrics endpoint, which is what the
-  # Higress console documents. It is a strict superset of Envoy's own :15090 —
-  # same 654 Envoy families plus ~48 `istio_agent_*` ones, including
-  # istio_agent_wasm_remote_fetch_count and istio_agent_wasm_cache_entries,
-  # which are worth watching on this stack: a non-zero remote fetch would mean
-  # a plugin is reaching for the flaky Aliyun registry instead of the bundled
-  # copy on the local plugin-server.
-  #
-  # NOT the admin API on 15000, which binds 127.0.0.1 only and must stay that
-  # way — it can rewrite Envoy's whole config.
-  #
-  # The valuable series here are the ai-statistics counters. Envoy's stat-tag
-  # extraction has already turned the dotted wasm metric names into labels:
-  #
-  #   route_upstream_model_consumer_metric_total_token{
-  #       ai_route="ai-chat", ai_cluster="outbound|8000||qwen-router.dns",
-  #       ai_model="qwen3.8-27b", ai_consumer="consumer-a"}
-  #
-  # Verified against the ledger: one request reporting 54/16/70 moved the
-  # metric by exactly 54/16/70 and the Redis balance by 70. Counters here and
-  # billing agree.
-  #
-  # NOT scraped from here: each consumer's REMAINING quota. That lives in
-  # higress-redis, which speaks RESP, not HTTP. A redis_exporter would be
-  # needed; see the gateway dashboard notes.
-  - job_name: higress
-    scrape_interval: 15s
-    metrics_path: /stats/prometheus
-    static_configs:
-      - targets:
-          - higress:15020
-        labels:
-          node: a100
-
-  # ---------------------------------------------------------------------------
-  # Higress CONTROL plane. The `higress` job above scrapes the gateway — the
-  # data plane — and that is the half that looks healthy during a control-plane
-  # failure. A wedged controller or a rejected xDS push leaves Envoy serving
-  # its last-known-good config indefinitely: requests still succeed, latency is
-  # normal, and the route you just applied simply never arrives.
-  #
-  # Reachable only on higress_higress-net, which Prometheus joins for this.
-  # ---------------------------------------------------------------------------
-
-  # NO apiserver job, deliberately — REMOVED 2026-09-04 after being permanently
-  # red for a day. It is kept out for the same reason the controller has never
-  # had one: a target that is always down teaches people to ignore red.
-  #
-  # History: this job worked while the apiserver answered anonymously. Adding
-  # `--auth-enabled` on 2026-09-03 closed that hole (an anonymous GET of the
-  # wasmplugins collection returned every consumer's plaintext credential), and
-  # every scrape has returned 403 since. The comment that used to live here
-  # still described the endpoint as anonymous, which the fix had made false the
-  # day before.
-  #
-  # Why it was not simply re-armed with a certificate. Measured 2026-09-04:
-  #
-  #   anonymous                                -> 403
-  #   client.crt (CN=higress, O=system:masters) -> 200
-  #   a CA-signed cert with any other identity  -> 403, on /metrics too
-  #
-  # The apiserver authorizes, it does not merely authenticate, and it serves no
-  # rbac.authorization.k8s.io API group — so there is no way to mint a
-  # read-only or metrics-only credential. The only cert that can scrape this is
-  # the shared cluster-admin one, which can also read every consumer's API key
-  # out of the key-auth object and rewrite all gateway config.
-  #
-  # Seven series is not worth putting that credential inside Prometheus, which
-  # is also attached to `edge`. The question this job was supposed to answer —
-  # "did my config change actually reach the gateway" — is answered better by
-  # the pilot_xds_* series below, because that is the hop that matters. Config
-  # write failures also surface directly: keymgr reports them,
-  # and apply.sh blocks until every object is verified.
-  #
-  # Reopen only if apiserver-side metrics become genuinely necessary, and treat
-  # "Prometheus holds a cluster-admin credential" as the cost being accepted.
-
-  # NO controller job, deliberately. The Higress controller exposes no
-  # Prometheus endpoint in this build: `higress serve --help` has no metrics
-  # flag, 8888 returns 404 for every metrics path, and 8889 answers 200 with
-  # the literal string "Lookit my cool website over HTTPS!" on ANY path — a
-  # placeholder that Prometheus scrapes happily and then fails to parse
-  # ("strconv.ParseFloat: parsing \"my\""). A permanently-down target is worse
-  # than no target: it teaches people to ignore red.
-  #
-  # The controller is not unobserved, though. It feeds pilot, so a wedged or
-  # rejecting controller shows up in the pilot_xds_* series below — which is
-  # the signal that actually matters, since that is what reaches Envoy.
-
-  # Istio pilot: xDS push latency and rejections, plus citadel_* certificate
-  # expiry gauges. The cert expiry series are the ones worth an alert — they
-  # fail silently and then all at once.
-  - job_name: higress-pilot
-    scrape_interval: 30s
-    static_configs:
-      - targets:
-          - pilot.svc:15014
-        labels:
-          node: a100
-
-  - job_name: caddy
-    scrape_interval: 15s
-    static_configs:
-      - targets:
-          - caddy:2020
-        labels:
-          node: a100
-
-  # ---------------------------------------------------------------------------
-  # ClickHouse — the per-request usage store (engine.requests, gateway.requests).
-  #
-  # Added after an audit found 1.0 GB of untenanted system log tables plus an
-  # 830 MB unrotated server log backing 396 KiB of actual traces. Nothing
-  # attributed that growth to ClickHouse: node-exporter reports host disk in
-  # aggregate only. Retention is now bounded by clickhouse/config.d, and this
-  # job is what makes a regression visible before it is measured in gigabytes.
-  #
-  # Series worth knowing:
-  #   ClickHouseAsyncMetrics_DiskUsed_default   — bytes on the data disk
-  #   ClickHouseAsyncMetrics_NumberOfTables     — table-count drift
-  #   ClickHouseMetrics_Query / _Merge          — live query and merge load
-  #   ClickHouseProfileEvents_FailedQuery       — cumulative failure counter
-  #
-  # Requires <prometheus> in clickhouse/config.d/prometheus.xml; the stock
-  # image ships that section commented out and exposes nothing.
-  # ---------------------------------------------------------------------------
-  - job_name: clickhouse
-    scrape_interval: 30s
-    # ClickHouse renders its whole async-metric set on every scrape, which is
-    # the slowest exposition in this file and the least time-sensitive. Disk
-    # and part counts move over hours, not seconds.
-    static_configs:
-      - targets:
-          - qwen36-27b-langfuse-clickhouse:9363
-        labels:
-          node: a100
-
-  # ---------------------------------------------------------------------------
-  # redis_exporter — the ai-quota LEDGER, i.e. the billing record.
-  #
-  # This is the one source on the node that is durable and exact. Everything
-  # else here is a rate: the Envoy ai-statistics counters reset when the gateway
-  # restarts, so `increase()` over a window that spans a restart undercounts,
-  # and an invoice must never be built from them.
-  #
-  # The series that matter:
-  #   redis_key_value{key="chat_quota:<consumer>"}  remaining tokens
-  #   redis_up                                      is the ledger reachable
-  #
-  # redis_key_value is emitted only for keys whose value parses as a number,
-  # which is exactly what ai-quota stores. The consumer name is inside the key,
-  # so the recording rules in alerts.yml lift it into an `ai_consumer` label to
-  # make it joinable with the gateway counters.
-  #
-  # Note the failure mode this closes: ai-quota answers 403 "No quota left"
-  # identically for never-seeded, exhausted, and Redis-down. redis_up plus a
-  # balance gauge tells those three apart without shelling into the box.
-  # ---------------------------------------------------------------------------
-  - job_name: redis-ledger
-    scrape_interval: 30s
-    static_configs:
-      - targets:
-          - qwen36-27b-redis-exporter:9121
-        labels:
-          node: a100
-
-  # ---------------------------------------------------------------------------
-  # Alertmanager — the delivery path itself.
-  #
-  # Worth scraping for exactly one reason: alertmanager_notifications_failed_total.
-  # A webhook the bot is rejecting (wrong bearer, bot down, endpoint renamed)
-  # otherwise looks identical to a quiet system — alerts fire, Alertmanager
-  # accepts them, and nothing arrives. That failure mode is how this stack got
-  # into a 14-hour silent outage in the first place, one layer up.
-  #
-  # Also: alertmanager_notification_latency_seconds and
-  # alertmanager_alerts{state="active"} for a sanity check against
-  # `curl /api/v1/alerts` on this server.
-  # ---------------------------------------------------------------------------
-  - job_name: alertmanager
-    scrape_interval: 30s
-    static_configs:
-      - targets:
-          - qwen36-27b-alertmanager:9093
-        labels:
-          node: a100
-
-  # ---------------------------------------------------------------------------
-  # engine-usage — EXACT per-consumer usage (2026-09-14).
-  #
-  # ClickHouse answers GET /engine_usage_metrics by aggregating engine.requests,
-  # one row per request SGLang finished (clickhouse/engine-usage-metrics.sql).
-  # Every value is a sum or an exact quantile over request rows for the last
-  # 1h/24h/7d/30d, labelled {consumer, window}. They are GAUGES: read the latest
-  # sample; never rate() or increase() them.
-  #
-  # This is what customer-facing usage and cost come from. The engine's own
-  # Prometheus counters (sglang:prompt_tokens_total etc.) stay for live views and
-  # alerts only: a consumer's counter is created by its first request after a
-  # replica start, so increase() never sees that request, and increase()
-  # extrapolates at window edges (measured: 11,194 reported for 29,079 real).
-  #
-  # Read-only ClickHouse user `engine_metrics` (users.d/engine-metrics.xml),
-  # password rendered from .env by deploy/render-prometheus-secrets.sh.
-  # ---------------------------------------------------------------------------
-  - job_name: engine-usage
-    scrape_interval: 60s
-    scrape_timeout: 20s
-    metrics_path: /engine_usage_metrics
-    basic_auth:
-      username: engine_metrics
-      password_file: /etc/prometheus/secrets/engine_metrics_clickhouse.pass
-    static_configs:
-      - targets:
-          - qwen36-27b-langfuse-clickhouse:8123
-        labels:
-          node: a100
-
-  # ---------------------------------------------------------------------------
-  # keymgr — per-key POLICY (2026-09-14). The ledger job above exports only
-  # the balance; a key's quota, daily/per-minute limits, live daily counter and
-  # next refill lived only in the bot, so "12.4M" could not be read against
-  # anything on a dashboard.
-  #
-  #   keymgr_consumer_info{ai_consumer,tier,refill,limited}   1
-  #   keymgr_consumer_quota_tokens{ai_consumer}   refill TARGET, not balance
-  #   keymgr_consumer_next_refill_timestamp_seconds{ai_consumer}
-  #   keymgr_consumer_daily_limit_tokens / _daily_used_tokens / _tpm_limit_tokens
-  #   keymgr_consumer_daily_window_reset_seconds{ai_consumer}
-  #
-  # A limit series is ABSENT when the key has no such limit. Same `ai_consumer`
-  # label as consumer:quota_balance:tokens, so the two join directly. The port
-  # is not published.
-  # ---------------------------------------------------------------------------
-  - job_name: keymgr
-    scrape_interval: 30s
-    static_configs:
-      - targets:
-          - keymgr:8080
-        labels:
-          node: a100
-
-  # ---------------------------------------------------------------------------
-  # side-svc (a side service), a separate compose project.
-  # On edge; a missing target is covered by PrometheusTargetDown.
-  # ---------------------------------------------------------------------------
-  - job_name: side-svc
-    static_configs:
-      - targets:
-          - side-svc:8080
         labels:
           node: a100
 

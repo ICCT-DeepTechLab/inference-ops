@@ -14,13 +14,15 @@ groups:
     rules:
       - alert: PrometheusTargetDown
         expr: up{job!~"prometheus"} == 0
-        for: 2m
+        # 5m (was 2m, 2026-12-06): a planned engine or gateway restart
+        # tripped it; a real outage still pages within 5 minutes.
+        for: 5m
         labels:
           severity: critical
           node: a100
         annotations:
           summary: "Scrape target {{ $labels.job }}/{{ $labels.instance }} is down"
-          description: "Prometheus cannot scrape {{ $labels.instance }} for job {{ $labels.job }} for over 2 minutes."
+          description: "Prometheus cannot scrape {{ $labels.instance }} for job {{ $labels.job }} for over 5 minutes."
 
   - name: gpu
     rules:
@@ -90,147 +92,60 @@ groups:
           description: "Host RAM is {{ $value | humanizePercentage }} utilised for 10 minutes."
 
   # ---------------------------------------------------------------------------
-  # Edge (Caddy)
-  #
-  # Everything here is invisible to the SGLang and router jobs by construction:
-  # these requests terminate at the edge and never reach an upstream, so no
-  # engine-side metric can report them. A client-side outage that looks like
-  # "no traffic" on the engine dashboards shows up in this group as a 401 rate.
+  # Qwen4-35B (GPU1, job sglang-qwen4; 2026-12-06). Not behind the router, so
+  # the router's breaker alerts never see it. Down is PrometheusTargetDown.
   # ---------------------------------------------------------------------------
-  - name: edge
+  - name: qwen4
     rules:
-      - alert: EdgeUpstreamUnhealthy
-        expr: caddy_reverse_proxy_upstreams_healthy == 0
-        for: 2m
-        labels:
-          severity: critical
-          node: a100
-        annotations:
-          summary: "Caddy cannot reach upstream {{ $labels.upstream }}"
-          description: >-
-            Caddy has marked {{ $labels.upstream }} unhealthy for 2 minutes.
-            Distinct from the router's own worker health-checks: this fires
-            when Caddy cannot reach the router at all, which is exactly the
-            case where router metrics stop arriving and cannot report it.
-
-      - alert: EdgeAuthRejectionRate
-        expr: sum(rate(caddy_http_request_duration_seconds_count{code="401"}[5m])) > 0.2
-        for: 10m
-        labels:
-          severity: warning
-          node: a100
-        annotations:
-          summary: "Edge rejecting {{ $value | printf \"%.2f\" }} req/s with 401"
-          description: >-
-            Sustained 401s at the edge: either a client is deployed with a
-            stale EDGE_API_KEY, or something is probing the endpoint. Ten
-            minutes of tolerance so a single misconfigured client restart does
-            not page.
-
-      # EdgeBodyCapRejections removed 2026-08-15 together with the Caddyfile's
-      # 8MB `request_body` cap (OCR sends base64 images inline and exceeds it on
-      # ordinary requests). Caddy no longer emits 413, so the rule could only
-      # ever be silent. Over-length prompts are now caught by SGLang against
-      # --context-length 169000, which surfaces as a 4xx from the engine, not
-      # from the edge.
-
-      - alert: EdgeServerErrors
-        expr: sum(rate(caddy_http_request_duration_seconds_count{code=~"5.."}[5m])) > 0.05
-        for: 5m
-        labels:
-          severity: critical
-          node: a100
-        annotations:
-          summary: "Edge serving 5xx at {{ $value | printf \"%.2f\" }} req/s"
-          description: "502/503/504 at Caddy means the router or workers are failing or timing out, seen from the client's side."
-
-      - alert: EdgeConfigReloadFailed
-        expr: caddy_config_last_reload_successful == 0
+      # Same test as ReplicaStalled (rules.yml): a queue and no compute.
+      - alert: Qwen4Stalled
+        expr: |
+          (min_over_time(sglang:num_queue_reqs{job="sglang-qwen4"}[3m]) > 0)
+          and on(instance)
+          (sum by (instance) (increase(sglang:realtime_tokens_total{job="sglang-qwen4",mode=~"prefill_compute|decode"}[3m])) < 1000)
         for: 1m
         labels:
-          severity: warning
+          severity: critical
           node: a100
         annotations:
-          summary: "Caddy config reload failed"
-          description: >-
-            Caddy is still serving its previous configuration; the running
-            edge has silently diverged from the Caddyfile in this repo.
+          summary: "qwen4 is stalled: {{ $value | printf \"%.0f\" }} waiting and no prefill or decode for 3+ min"
+          description: "qwen4-35b holds a queue and computed under 1000 tokens in 3 minutes. GET /metrics/queue on qwen4-35b shows who waits; check the qwen4-35b log."
 
-  # ---------------------------------------------------------------------------
-  # Storage (ClickHouse)
-  #
-  # Added after an audit found ~1.0 GB of untenanted system log tables and an
-  # 830 MB unrotated server log backing 396 KiB of real traces. node-exporter
-  # reports host disk in aggregate only, so nothing attributed that growth to
-  # ClickHouse until it was looked for deliberately. Retention is now bounded
-  # by clickhouse/config.d; these rules catch a regression.
-  # ---------------------------------------------------------------------------
-  - name: storage
-    rules:
-      # The exact usage record stopped growing while the engine kept serving:
-      # Vector, the exporter files or ClickHouse is broken, and every usage and
-      # cost number the bot shows is going stale.
-      - alert: EngineUsageRecordsStale
-        expr: >-
-          (time() - max(engine_usage_last_record_timestamp_seconds{source="engine"}) > 900)
-            and on() (sum(increase(sglang:num_requests_total[15m])) > 0)
-        for: 10m
-        labels:
-          severity: warning
-          node: a100
-        annotations:
-          summary: "No engine usage record for {{ $value | humanizeDuration }} while serving"
-          description: >-
-            engine.requests has stopped receiving rows although the engine is
-            finishing requests. Check the Vector engine_request_files source,
-            logs/<replica>/request-metrics/ and the ClickHouse sink.
-
-      - alert: EngineUsageScrapeDown
-        expr: up{job="engine-usage"} == 0
-        for: 10m
-        labels:
-          severity: warning
-          node: a100
-        annotations:
-          summary: "Exact usage endpoint unreachable"
-          description: >-
-            Prometheus cannot read /engine_usage_metrics from ClickHouse, so the
-            bot's usage and cost screens have no exact data.
-
-      - alert: ClickHouseDiskFilling
-        expr: >-
-          ClickHouseAsyncMetrics_DiskUsed_default
-            / clamp_min(ClickHouseAsyncMetrics_DiskTotal_default
-                        + ClickHouseAsyncMetrics_DiskUsed_default, 1) > 0.85
+      # KV full for long: requests queue or get retracted. Briefly full is
+      # normal with HiCache, so 15 minutes.
+      - alert: Qwen4KvSaturated
+        expr: sglang:token_usage{job="sglang-qwen4"} > 0.97
         for: 15m
         labels:
           severity: warning
           node: a100
         annotations:
-          summary: "ClickHouse data disk {{ $value | humanizePercentage }} used"
-          description: "The usage store is running out of room. Check retention with deploy/apply-clickhouse-retention.sh."
+          summary: "qwen4 KV pool {{ $value | humanizePercentage }} full for 15 min"
+          description: "Waiting requests on qwen4 will queue or be retracted. GET /metrics/queue on qwen4-35b shows the queue."
 
-      - alert: ClickHouseSelfObservationDominates
-        expr: >-
-          ClickHouseAsyncMetrics_TotalBytesOfMergeTreeTablesSystem > 5e9
-        for: 30m
+      # Patch 12 (deploy/qwen4-patch/loopguard.py) ended a request that was
+      # repeating itself. The engine log has the rid; request-metrics map it to
+      # the key. One now and then is the guard working; a run means a
+      # client or prompt drives the model into loops.
+      - alert: Qwen4RepetitionLoopStopped
+        expr: increase(sglang:loopguard_stops_total{job="sglang-qwen4"}[30m]) > 0
+        labels:
+          severity: info
+          node: a100
+        annotations:
+          summary: "qwen4 stopped {{ $value | printf \"%.0f\" }} looping request(s) in 30 min"
+          description: "The repetition stop ended requests whose output repeated itself. grep loopguard in the qwen4-35b log for the rid."
+
+      # A request decoded 30k+ tokens: a loop the guard missed, or a client
+      # asking for that much. Either way ~2.5 min of GPU1.
+      - alert: Qwen4VeryLongGeneration
+        expr: |
+          sum(increase(sglang:generation_tokens_histogram_count{job="sglang-qwen4"}[30m]))
+          - sum(increase(sglang:generation_tokens_histogram_bucket{job="sglang-qwen4",le="30000.0"}[30m]))
+          > 0.5
         labels:
           severity: warning
           node: a100
         annotations:
-          summary: "ClickHouse system tables above 5 GB"
-          description: >-
-            system.* has outgrown its retention envelope — the failure mode
-            this node already hit once, where trace_log and text_log held a
-            gigabyte to back a few hundred kilobytes of traces. Confirm the
-            TTLs survived with deploy/apply-clickhouse-retention.sh.
-
-      - alert: ClickHouseQueryFailures
-        expr: rate(ClickHouseProfileEvents_FailedQuery[5m]) > 0.1
-        for: 10m
-        labels:
-          severity: warning
-          node: a100
-        annotations:
-          summary: "ClickHouse failing {{ $value | printf \"%.2f\" }} queries/s"
-          description: "Vector inserts or the engine-usage scrape are failing at the database; usage numbers stop updating."
+          summary: "qwen4 generated 30k+ tokens for a request in the last 30 min"
+          description: "Likely a repetition loop the stop missed. request-metrics logs (finish_reason length) name the request and key."

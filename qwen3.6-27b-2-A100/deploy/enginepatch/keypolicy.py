@@ -1,15 +1,15 @@
 """Patch 5: per-key context window and reasoning effort.
 
 The gateway authenticates a key and stamps its name on the request as
-x-request-id-labels {"consumer": ...} (deploy/higress-consumer-label.sh,
-OVERWRITE_IF_EXISTS_OR_ADD), and SGLang keeps it as obj.custom_labels. The
+x-request-id-labels {"consumer": ...} (overwriting any copy the client
+sent), and SGLang keeps it as obj.custom_labels. The
 gateway itself cannot vary a limit per key: a WasmPlugin matchRule never
 selects by consumer, and it cannot count prompt tokens. The engine can do both,
 so per-key limits that depend on tokens live here.
 
 POLICY FILE
 
-keymgr is its only writer (EnginePolicy in keymgr/bot.cs). It is
+It is written by the key-management side (not in this repo) and
 re-read when its mtime or size changes, checked at most once a second:
 
     {"version": 1,

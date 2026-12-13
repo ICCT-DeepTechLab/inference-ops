@@ -2,13 +2,10 @@
 # Unit tests for the `serving` group in rules.yml —
 #   promtool test rules prometheus/serving_rules_test.yml
 #
-# Separate from rules_test.yml because these need the real 15s evaluation
-# interval: the quota tests run at 10m, which would step straight over a
-# 2-minute `for:`.
-#
-# The shapes are 2026-09-16's: r1 with a queue while r0 is idle (14:20), both
-# replicas queued (a burst: must NOT count as stranded), and a queue that never
-# empties (11:11).
+# The stranded recording rule keeps 2026-09-16's shapes (r1 queued while r0
+# idles; both queued in a burst must NOT count). ReplicaStalled replaced the
+# queue alerts on 2026-10-25: a queue alone is normal, a queue with no compute
+# is not.
 # =============================================================================
 
 rule_files:
@@ -45,213 +42,98 @@ tests:
         exp_samples:
           - labels: 'node:engine_queue_stranded:bool'
             value: 0
-      # Always present, so the bot's minute count has a denominator.
+      # Always present, so a minute count has a denominator.
       - expr: node:engine_queue_stranded:bool
         eval_time: 12m
         exp_samples:
           - labels: 'node:engine_queue_stranded:bool'
             value: 0
 
-    alert_rule_test:
-      # A 5-minute strand is the normal cost of cache_aware routing: quiet.
-      - eval_time: 6m
-        alertname: EngineQueueStrandedOnOneReplica
-        exp_alerts: []
-      - eval_time: 14m
-        alertname: EngineQueueStrandedOnOneReplica
-        exp_alerts: []
 
   # ---------------------------------------------------------------------------
   - interval: 15s
-    name: stranded 20 of 60 minutes fires once, with the numbers
+    name: a replica with a queue and no compute stalls; a busy or idle one does not
 
     input_series:
-      # 0-3m: r0 queued (peak 2), r1 idle -> stranded on r0
-      # 3-25m: r1 queued (peak 3), r0 idle -> stranded on r1
-      # 25-70m: nothing queued
+      # r0: works for 2 min, then nothing moves; 3 stay queued.
       - series: 'sglang:num_queue_reqs{job="sglang-workers",instance="qwen36-27b-r0:8001"}'
-        values: '1x5 2x5 0x269'
-      - series: 'sglang:num_running_reqs{job="sglang-workers",instance="qwen36-27b-r0:8001"}'
-        values: '1x11 0x269'
+        values: '3x40'
+      - series: 'sglang:realtime_tokens_total{job="sglang-workers",instance="qwen36-27b-r0:8001",mode="decode"}'
+        values: '0+500x8 4000x32'
+      - series: 'sglang:realtime_tokens_total{job="sglang-workers",instance="qwen36-27b-r0:8001",mode="prefill_compute"}'
+        values: '0x40'
+      # r1: every seat on a long agent turn, 2 queued, nothing admitted for
+      # 10 min, decoding all along (10-21 15:06): busy, not stalled.
       - series: 'sglang:num_queue_reqs{job="sglang-workers",instance="qwen36-27b-r1:8002"}'
-        values: '0x11 2x40 3x47 0x181'
-      - series: 'sglang:num_running_reqs{job="sglang-workers",instance="qwen36-27b-r1:8002"}'
-        values: '0x11 1x88 0x181'
+        values: '2x40'
+      - series: 'sglang:realtime_tokens_total{job="sglang-workers",instance="qwen36-27b-r1:8002",mode="decode"}'
+        values: '0+600x40'
+      - series: 'sglang:queue_time_seconds_count{job="sglang-workers",instance="qwen36-27b-r1:8002"}'
+        values: '50x40'
+      # r8: stuck, but still answering the router's 1-token health probes
+      # (~2 tokens every 15 s): must fire.
+      - series: 'sglang:num_queue_reqs{job="sglang-workers",instance="qwen36-27b-r8:8008"}'
+        values: '5x40'
+      - series: 'sglang:realtime_tokens_total{job="sglang-workers",instance="qwen36-27b-r8:8008",mode="decode"}'
+        values: '0+2x40'
+      # r9: idle, no queue, no compute: quiet.
+      - series: 'sglang:num_queue_reqs{job="sglang-workers",instance="qwen36-27b-r9:8009"}'
+        values: '0x40'
+      - series: 'sglang:realtime_tokens_total{job="sglang-workers",instance="qwen36-27b-r9:8009",mode="decode"}'
+        values: '0x40'
 
     alert_rule_test:
-      - eval_time: 19m
-        alertname: EngineQueueStrandedOnOneReplica
-        exp_alerts: []
-      - eval_time: 30m
-        alertname: EngineQueueStrandedOnOneReplica
+      # r0 stopped at 2m: its 3m window is flat from 5m, then `for` 1m, so it
+      # fires at 6m and is not yet firing at 4m30s. r8 never did more than
+      # probe tokens, so it fires a minute after its first samples.
+      - eval_time: 4m30s
+        alertname: ReplicaStalled
         exp_alerts:
           - exp_labels:
-              severity: warning
+              severity: critical
               node: a100
+              job: sglang-workers
+              instance: qwen36-27b-r8:8008
             exp_annotations:
               summary: >-
-                Stranded 25 of the last 60 min (a queue on one replica, the
-                other free): r1 queued 22 min, peak 3 waiting; r0 queued 3 min,
-                peak 2 waiting; /errors has the history.
+                r8 is stalled: 5 waiting and no prefill or decode for 3+ min.
               description: >-
-                One replica had a queue while the other had no queue and a free
-                slot for 20 of the last 60 minutes. This is cache_aware routing
-                keeping a session on the replica that holds its prefix: the
-                router balances only on its own in-flight request counts, not on
-                KV use or queue length. Queued clients may give up (see
-                GatewayClientsLeavingBeforeReply). The bot's /errors shows the
-                minutes; tuning/docs/ROUTING.md has the options.
-      # Below 20 of 60 from ~65m (the 3-25m strand ages out), then kept 20m.
-      - eval_time: 90m
-        alertname: EngineQueueStrandedOnOneReplica
-        exp_alerts: []
-
-  # ---------------------------------------------------------------------------
-  - interval: 15s
-    name: a queue that never empties, and one that blinks empty
-
-    input_series:
-      # r0: 3 queued for 13 minutes straight.
-      - series: 'sglang:num_queue_reqs{job="sglang-workers",instance="qwen36-27b-r0:8001"}'
-        values: '3x52'
-      # r1: queued, but empty for one sample every 5 minutes.
-      - series: 'sglang:num_queue_reqs{job="sglang-workers",instance="qwen36-27b-r1:8002"}'
-        values: '2x19 0 2x19 0 2x12'
-      - series: 'sglang:num_running_reqs{job="sglang-workers",instance="qwen36-27b-r0:8001"}'
-        values: '1x52'
-      - series: 'sglang:num_running_reqs{job="sglang-workers",instance="qwen36-27b-r1:8002"}'
-        values: '1x52'
-
-    alert_rule_test:
-      - eval_time: 9m
-        alertname: EngineQueueNotDraining
-        exp_alerts: []
-      - eval_time: 12m
-        alertname: EngineQueueNotDraining
+                The replica holds a queue and has computed fewer than 1000 tokens in
+                3 minutes: the scheduler is stuck, or everything it runs makes no
+                progress. GET /metrics/queue on the replica shows who waits; the replica log since the stall
+                shows the last forward step. Draining it moves new requests to the
+                other replica; the queued ones stay until it recovers or is rolled.
+      - eval_time: 7m
+        alertname: ReplicaStalled
         exp_alerts:
           - exp_labels:
-              severity: warning
+              severity: critical
               node: a100
               job: sglang-workers
               instance: qwen36-27b-r0:8001
             exp_annotations:
-              summary: "qwen36-27b-r0:8001 has had a queue for over 10 minutes"
+              summary: >-
+                r0 is stalled: 3 waiting and no prefill or decode for 3+ min.
               description: >-
-                qwen36-27b-r0:8001 has not had an empty queue for 10 minutes
-                (now 3 waiting at the low point). Check whether the
-                running requests still have clients: grep the replica log for
-                "but the state was deleted in TokenizerManager". /health shows the
-                queues.
-
-  # ---------------------------------------------------------------------------
-  - interval: 15s
-    name: gateway error causes
-
-    input_series:
-      # 2026-09-16 11:00 for consumer-a: 69 left early, 12 timeouts.
-      - series: 'gateway_usage_error_requests{window="1h",consumer="consumer-a",cause="left_before_reply",job="engine-usage"}'
-        values: '69x20'
-      - series: 'gateway_usage_error_requests{window="1h",consumer="consumer-a",cause="timeout",job="engine-usage"}'
-        values: '12x20'
-      # A normal hour: 5 left early, no alert.
-      - series: 'gateway_usage_error_requests{window="1h",consumer="consumer-c",cause="left_before_reply",job="engine-usage"}'
-        values: '5x20'
-      # Only the 1h window alerts; the 24h tail of yesterday must not.
-      - series: 'gateway_usage_error_requests{window="24h",consumer="consumer-d",cause="timeout",job="engine-usage"}'
-        values: '3x20'
-      - series: 'gateway_usage_error_requests{window="1h",consumer="consumer-d",cause="server_error",job="engine-usage"}'
-        values: '2x20'
-
-    alert_rule_test:
-      - eval_time: 3m
-        alertname: GatewayClientsLeavingBeforeReply
-        exp_alerts:
+                The replica holds a queue and has computed fewer than 1000 tokens in
+                3 minutes: the scheduler is stuck, or everything it runs makes no
+                progress. GET /metrics/queue on the replica shows who waits; the replica log since the stall
+                shows the last forward step. Draining it moves new requests to the
+                other replica; the queued ones stay until it recovers or is rolled.
           - exp_labels:
-              severity: warning
+              severity: critical
               node: a100
-              consumer: consumer-a
+              job: sglang-workers
+              instance: qwen36-27b-r8:8008
             exp_annotations:
-              summary: "consumer-a: 69 requests abandoned before any reply in the last hour"
+              summary: >-
+                r8 is stalled: 5 waiting and no prefill or decode for 3+ min.
               description: >-
-                The client closed the connection before the first byte, which on
-                this node means it waited in a queue or in a long prefill and gave
-                up. Look for EngineQueueStrandedOnOneReplica or
-                EngineQueueNotDraining at the same time. /errors consumer-a
-                in the bot lists the requests.
-      - eval_time: 3m
-        alertname: GatewayTimeouts
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              node: a100
-              consumer: consumer-a
-            exp_annotations:
-              summary: "consumer-a: 12 gateway timeouts (504/408) in the last hour"
-              description: >-
-                The gateway gave up on a request. The stream idle timeout is 900 s
-                since 2026-09-16 (was 180 s), equal to the router's
-                --request-timeout-secs, so a timeout now means a request produced
-                nothing for 15 minutes.
-      # Two 5xx is under the threshold of 3.
-      - eval_time: 3m
-        alertname: GatewayServerErrors
-        exp_alerts: []
-
-  # ---------------------------------------------------------------------------
-  - interval: 1m
-    name: wrong-key bursts per host
-
-    input_series:
-      # 300 bad POSTs in an hour on the direct hostname: a real stale-key
-      # client, and the only thing this rule is meant to catch.
-      - series: 'caddy_http_request_duration_seconds_count{code="401",host="model.example.com",method="POST",server="srv1",handler="subroute"}'
-        values: '0+5x70'
-      # A path scanner sweeping .env files at the SAME hostname, an order of
-      # magnitude louder, all GET. Must NOT fire: it is refused before routing
-      # and there is nothing to do about it. This is the 2026-09-21 fix.
-      - series: 'caddy_http_request_duration_seconds_count{code="401",host="model.example.com",method="GET",server="srv1",handler="subroute"}'
-        values: '0+50x70'
-      # A few an hour on the gateway: under the threshold of 5.
-      - series: 'caddy_http_request_duration_seconds_count{code="401",host="gateway.example.com",method="POST",server="srv1",handler="subroute"}'
-        values: '0+0.05x70'
-      # _other is scanners hitting the bare IP; ignored.
-      - series: 'caddy_http_request_duration_seconds_count{code="401",host="_other",method="POST",server="srv1",handler="subroute"}'
-        values: '0+10x70'
-      - series: 'gateway_usage_error_requests{window="1h",consumer="unauthenticated",cause="no_key",job="engine-usage"}'
-        values: '60x70'
-
-    alert_rule_test:
-      - eval_time: 70m
-        alertname: EdgeWrongKeyBurst
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              node: a100
-              host: model.example.com
-            exp_annotations:
-              summary: "model.example.com: 300 wrong-key API calls in the last hour"
-              description: >-
-                A client is POSTing a bad key at model.example.com. POST-only on
-                purpose: GET 401s here are path scanners probing for .env files,
-                which are refused before routing and need no action. Tell them
-                apart before digging — a scanner fires at BOTH shared-key hostnames
-                in the same minute with a low count, a real stale-key client hits
-                one hostname and keeps going. Find it with docker logs on the Caddy
-                container filtered to this host and status 401; the client_ip is in
-                each line. For the gateway hostname, /errors unauthenticated in the
-                bot lists them. Caddy logs only to stdout, so recreating the
-                container loses the evidence — look before rolling anything.
-      - eval_time: 70m
-        alertname: GatewayWrongKeyBurst
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              node: a100
-            exp_annotations:
-              summary: "Gateway: 60 requests with a bad or missing key in the last hour"
-              description: >-
-                Per-key gateway hostname. /errors unauthenticated in the bot lists
-                the requests with the client address.
+                The replica holds a queue and has computed fewer than 1000 tokens in
+                3 minutes: the scheduler is stuck, or everything it runs makes no
+                progress. GET /metrics/queue on the replica shows who waits; the replica log since the stall
+                shows the last forward step. Draining it moves new requests to the
+                other replica; the queued ones stay until it recovers or is rolled.
 
   # ---------------------------------------------------------------------------
   # Router circuit breakers (2026-09-21). smg_worker_cb_state: 0 closed,
@@ -412,8 +294,8 @@ tests:
                 replica, which is what happened on 2026-09-20 and twice on
                 2026-09-21 (docs/INCIDENT-2026-09-20-IMAGE-TOKEN-CASCADE.md). A
                 malformed-prompt 500 costs 1 credit per request since af8b24e, so
-                ten client requests trip one worker. `/errors <consumer>` in the
-                bot lists the 5xx with request ids.
+                ten client requests trip one worker. The router log has the 5xx
+                with request ids.
       # That 2-minute open never satisfied the state rule's 1-minute `for:` plus
       # evaluation alignment reliably — this is exactly the gap it covers.
       # Once aged out of the lookback: RESOLVED means "not recently", not "fixed".

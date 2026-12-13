@@ -23,11 +23,11 @@ next morning, ~10 h later, with r1 serving 100% of traffic.
 > 32 KB buffer limit and every poisoned body is 400–545 KB (§3a). §8 item 1 lists
 > the three layers that could.
 
-Companion docs: `OPERATIONS.md` (rolling a replica), `OBSERVABILITY.md`,
+Companion docs: `OPERATIONS.md` (rolling a replica),
 the router block in `../docker-compose.yml` (policy and admission-control
-rationale), and
-`../../gateway/config/wasmplugins/transformer.yaml` (the
-`skip_special_tokens` rule and why it is scoped to `ai-chat`).
+rationale), and the gateway's
+`transformer` plugin config (the `skip_special_tokens` rule and why it is
+scoped to `ai-chat`; not in this repo).
 
 ## 1. Timeline
 
@@ -234,7 +234,7 @@ separate surface and still unassessed.
 ### Applied 2026-09-21, and it does NOT work for the bodies that matter
 
 The Higress `transformer` plugin now forces `skip_special_tokens: true` on
-`ai-chat` (`../../gateway/config/wasmplugins/transformer.yaml`). The
+`ai-chat` (gateway config, not in this repo). The
 rule is live and correct — Envoy's ECDS dump holds it bound to the `ai-chat`
 route, `last_update_success: 1`, `update_rejected: 0` — **but it silently does not
 apply to large request bodies, and every poisoned body is large.**
@@ -265,7 +265,7 @@ before forwarding it, paying that memory per concurrent request and adding it to
 TTFT on a node where cold prefill already dominates. The enforcement point has to
 be somewhere that already has the whole request: the router or the engine.
 
-**Open question with a billing edge, worth its own check.**
+**Open question, worth its own check.**
 `request-validation` bounds `max_tokens` at 70,000 on this same route by the same
 wasm body-buffering mechanism, so it is likely blind above the same threshold —
 i.e. unenforced for exactly the large agent requests it was written to bound. The

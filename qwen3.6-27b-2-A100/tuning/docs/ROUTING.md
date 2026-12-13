@@ -289,8 +289,8 @@ gap at those moments:
 | 3+ | ~19 | no: the guard should already have fired; not explained yet |
 
 This is now the recording rule `node:engine_queue_stranded:bool` and the alert
-`EngineQueueStrandedOnOneReplica` (docs/OBSERVABILITY.md → Serving alerts); the
-bot's `/errors` prints the minutes.
+`EngineQueueStrandedOnOneReplica` (prometheus/rules.yml, serving group); the alert
+was removed 2026-10-25, the recording rule stays.
 
 ## The mechanism, from source (gateway-v0.3.1; the image runs 0.3.2)
 

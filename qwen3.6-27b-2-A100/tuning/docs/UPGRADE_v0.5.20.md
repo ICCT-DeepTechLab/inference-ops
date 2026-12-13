@@ -94,7 +94,7 @@ image**: they would overwrite v0.5.20's `tokenizer_manager.py` and
 - **`/v1/responses`**: storage is now off unless `--enable-response-store`.
   `previous_response_id` and `background` return 400; `store: true` is
   accepted and not persisted. The gateway already offers creation only and
-  asks for `store: false` (`gateway/config/ingresses/ai-responses.yaml`).
+  asks for `store: false`.
 - `/get_server_info` keys, predicted from the field declarations:
   - gone: `custom_sigquit_handler`, `stat_loggers`, `kv_canary_real_data`,
     `enable_prefill_context_parallel`, `prefill_cp_mode`,
